@@ -57,3 +57,8 @@ add_executable(${TARGET} homeo-score.cpp ../jspace/jlens-model.cpp ../jspace/jle
 target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
 target_include_directories(${TARGET} PRIVATE ${CMAKE_SOURCE_DIR} ${CMAKE_SOURCE_DIR}/vendor ../jspace)
 install(TARGETS ${TARGET} RUNTIME)
+
+set(TARGET homeo-neurons)
+add_executable(${TARGET} homeo-neurons.cpp)
+target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
+install(TARGETS ${TARGET} RUNTIME)
