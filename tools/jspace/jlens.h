@@ -80,8 +80,9 @@ inline int jlens_file_kind(FILE * f, int64_t n_embd, int64_t n_layer) {
     return kind;
 }
 
-// load GGUF, create tensors in the given backend buffer type (e.g. CUDA), upload data
-bool jlens_model_load(const char * path, ggml_backend_buffer_type_t buft, jlens_model & out);
+// load GGUF, create tensors in the given backend buffer type (e.g. CUDA), upload data. with_head = false leaves out
+// output.weight (727 MiB for GLM-4-32B Q4_K_S), for graphs that never reach the unembedding (the lens fits)
+bool jlens_model_load(const char * path, ggml_backend_buffer_type_t buft, jlens_model & out, bool with_head = true);
 void jlens_model_free(jlens_model & m);
 
 struct jlens_forward {
@@ -130,9 +131,8 @@ bool jlens_build_forward(const jlens_weights & m, int n_tokens, bool with_grad_f
 // the LRP detach values IN-GRAPH and marks them as outputs, so the phase-2
 // graph's leaf inputs can alias them directly (no separate leaf buffers):
 //   jlens_dt_<il>_rmsinv_<k>  [1, n_tokens]  k = 0 attn, 1 post_attn, 2 ffn, 3 post_ffw
-//   jlens_dt_<il>_sig         [n_ff, n_tokens]  sigmoid(gate)
+//   jlens_dt_<il>_sigup       [n_ff, n_tokens]  sigmoid(gate) * up
 //   jlens_dt_<il>_silu        [n_ff, n_tokens]  silu(gate)
-//   jlens_dt_<il>_up          [n_ff, n_tokens]
 //   jlens_dt_<il>_qp          [n_embd_head, n_tokens, n_head]     roped queries, heads last
 //   jlens_dt_<il>_kp          [n_embd_head, n_tokens, n_head_kv]  roped keys, heads last
 //   jlens_dt_<il>_vt          [n_tokens, n_embd_head, n_head_kv]  values, transposed
@@ -142,7 +142,7 @@ bool jlens_build_forward(const jlens_weights & m, int n_tokens, bool with_grad_f
 // jlens_build_forward_lrp builds the same network with the LRP rules baked in as
 // detached-leaf structure, so ordinary autodiff over it yields the LRP backward:
 //   rms_norm(x)*w  -> (x * rms_inv_leaf) * w                 (LN-rule)
-//   swiglu(g, u)   -> 0.5*(g*sig_leaf)*up_detached + 0.5*silu_leaf*u
+//   swiglu(g, u)   -> 0.5*g*(sig*up)_leaf + 0.5*silu_leaf*u
 //                                                        (identity + half rule)
 //   attention      -> its first-order expansion around the dt q, k, v, P (true derivative):
 //                     s = scale (kp_d . (q - q_d) + (k - k_d) . qp_d), P = P_d + (s - sum_kv P_d s) P_d,
@@ -154,9 +154,8 @@ bool jlens_build_forward(const jlens_weights & m, int n_tokens, bool with_grad_f
 // ~1.3% after. Attention linearized at those values was 1.5-3.5% (17% without TF32) off the S-lens transpose.
 struct jlens_lrp_leaves {
     ggml_tensor * rms_inv[4] = {}; // [1, n_tokens], one per norm site
-    ggml_tensor * sig_gate   = nullptr; // [n_ff, n_tokens]
+    ggml_tensor * sig_up     = nullptr; // [n_ff, n_tokens] sigmoid(gate) * up (one leaf instead of two: 0.7 GB less VRAM)
     ggml_tensor * silu_gate  = nullptr; // [n_ff, n_tokens]
-    ggml_tensor * up         = nullptr; // [n_ff, n_tokens]
     ggml_tensor * qp         = nullptr; // [n_embd_head, n_tokens, n_head]
     ggml_tensor * kp         = nullptr; // [n_embd_head, n_tokens, n_head_kv]
     ggml_tensor * vt         = nullptr; // [n_tokens, n_embd_head, n_head_kv]

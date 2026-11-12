@@ -30,7 +30,7 @@ static bool gguf_get_i64(const gguf_context * gguf, const char * key, int64_t & 
     return true;
 }
 
-bool jlens_model_load(const char * path, ggml_backend_buffer_type_t buft, jlens_model & out) {
+bool jlens_model_load(const char * path, ggml_backend_buffer_type_t buft, jlens_model & out, bool with_head) {
     // map the whole file
     int fd = open(path, O_RDONLY);
     if (fd < 0) { perror("open"); return false; }
@@ -88,6 +88,7 @@ bool jlens_model_load(const char * path, ggml_backend_buffer_type_t buft, jlens_
         const char *        name = gguf_get_tensor_name(out.gguf, i);
         const int64_t *     ne   = gguf_get_tensor_ne(out.gguf, i);
         const enum ggml_type type = gguf_get_tensor_type(out.gguf, i);
+        if (!with_head && strcmp(name, "output.weight") == 0) continue;
 
         int n_dims = 0;
         for (int d = 0; d < GGML_MAX_DIMS; ++d) if (ne[d] != 1 || d == 0) n_dims = d + 1;
@@ -109,8 +110,9 @@ bool jlens_model_load(const char * path, ggml_backend_buffer_type_t buft, jlens_
             fprintf(stderr, "%s: tensor %s out of bounds (corrupt gguf?)\n", __func__, name);
             return false;
         }
-        ggml_tensor * t = out.tensors[name];
-        ggml_backend_tensor_set(t, (const uint8_t *) out.file_map + offset, 0, size);
+        const auto it = out.tensors.find(name);
+        if (it == out.tensors.end()) continue; // left out (with_head = false)
+        ggml_backend_tensor_set(it->second, (const uint8_t *) out.file_map + offset, 0, size);
     }
 
     fprintf(stderr, "%s: loaded %lld tensors (%.2f GiB), n_layer=%lld n_embd=%lld n_head=%lld/%lld n_ff=%lld n_vocab=%lld\n",

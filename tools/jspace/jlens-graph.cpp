@@ -26,8 +26,8 @@ static ggml_tensor * gqa_expand(ggml_context * ctx, ggml_tensor * x, int64_t n_h
 
 // one GLM-4 dense block: post-norm attention + swiglu MLP with residuals.
 // dt_src mode: instead of the raw detach sources, emits the FINAL detached leaf
-// values computed in-graph (rms_inv = 1/sqrt(mean(x^2)+eps), sigmoid(gate),
-// silu(gate), up) so the LRP graph's leaf inputs can alias them directly —
+// values computed in-graph (rms_inv = 1/sqrt(mean(x^2)+eps), sigmoid(gate)*up,
+// silu(gate), attention's q, k, v, P) so the LRP graph's leaf inputs can alias them directly —
 // no separate leaf buffers, no host roundtrip. dt_one/dt_eps are [1] f32
 // constant leaves (1.0, norm_eps) supplied by the caller.
 // ckv: chunk mode (see jlens_upper_chunk); the block's queries are the n_tokens chunk positions and
@@ -224,21 +224,19 @@ static ggml_tensor * glm_block(ggml_context * ctx, const jlens_weights & m, int 
                                     up_out->nb[1], n_ff * up_out->nb[0]));
     if (dt_src) {
         char name[64];
-        snprintf(name, sizeof(name), "jlens_dt_%d_sig", il);
-        ggml_tensor * sg = ggml_sigmoid(ctx, gate);
-        ggml_set_name(sg, name); ggml_set_output(sg); dt_src->push_back(sg);
+        snprintf(name, sizeof(name), "jlens_dt_%d_sigup", il);
+        ggml_tensor * su = ggml_mul(ctx, ggml_sigmoid(ctx, gate), up);
+        ggml_set_name(su, name); ggml_set_output(su); dt_src->push_back(su);
         snprintf(name, sizeof(name), "jlens_dt_%d_silu", il);
         ggml_tensor * sl = ggml_silu(ctx, gate);
         ggml_set_name(sl, name); ggml_set_output(sl); dt_src->push_back(sl);
-        snprintf(name, sizeof(name), "jlens_dt_%d_up", il);
-        ggml_set_name(up, name);   ggml_set_output(up);   dt_src->push_back(up);
     }
     if (lrp) {
         // identity + half rule by construction:
-        //   y = 0.5*(g*sig_leaf)*up_leaf + 0.5*silu_leaf*u
+        //   y = 0.5*g*(sig*up)_leaf + 0.5*silu_leaf*u
         // autodiff gives dg = 0.5*dy*sig*u (identity rule on silu, half rule on the
         // product) and du = 0.5*dy*silu(g) (half rule). Forward value unchanged.
-        ggml_tensor * a = ggml_mul(ctx, ggml_mul(ctx, gate, lrp->sig_gate), lrp->up);
+        ggml_tensor * a = ggml_mul(ctx, gate, lrp->sig_up);
         ggml_tensor * b = ggml_mul(ctx, lrp->silu_gate, up);
         cur = ggml_add(ctx, ggml_scale(ctx, a, 0.5f), ggml_scale(ctx, b, 0.5f));
     } else {
@@ -531,13 +529,7 @@ bool jlens_build_forward_dt(const jlens_weights & m, int n_tokens, jlens_forward
         out.l_out[il] = cur;
         inpL = cur;
     }
-
-    out.logits = ggml_mul_mat(ctx, m.get("output.weight"),
-                              rms_norm_mul(ctx, inpL, m.get("output_norm.weight"), hp.norm_eps));
-    ggml_set_name(out.logits, "jlens_logits");
-    ggml_build_forward_expand(out.gf, out.logits);
-    ggml_set_output(out.logits);
-    return true;
+    return true; // no head: nothing reads the dt logits
 }
 
 // phase 2: LRP-structured graph (LN-rule + identity/half rule via detached leaves);
@@ -587,13 +579,11 @@ bool jlens_build_forward_lrp(const jlens_weights & m, int n_tokens, jlens_lrp_fo
             ggml_set_name(lv.rms_inv[k], name);
             ggml_set_input(lv.rms_inv[k]);
         }
-        lv.sig_gate  = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_ff, n_tokens);
+        lv.sig_up    = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_ff, n_tokens);
         lv.silu_gate = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_ff, n_tokens);
-        lv.up        = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_ff, n_tokens);
         char name[64];
-        snprintf(name, sizeof(name), "jlens_lrp_%d_sig",  il); ggml_set_name(lv.sig_gate,  name); ggml_set_input(lv.sig_gate);
-        snprintf(name, sizeof(name), "jlens_lrp_%d_silu", il); ggml_set_name(lv.silu_gate, name); ggml_set_input(lv.silu_gate);
-        snprintf(name, sizeof(name), "jlens_lrp_%d_up",   il); ggml_set_name(lv.up,        name); ggml_set_input(lv.up);
+        snprintf(name, sizeof(name), "jlens_lrp_%d_sigup", il); ggml_set_name(lv.sig_up,    name); ggml_set_input(lv.sig_up);
+        snprintf(name, sizeof(name), "jlens_lrp_%d_silu",  il); ggml_set_name(lv.silu_gate, name); ggml_set_input(lv.silu_gate);
         const int64_t D = hp.n_embd_head;
         lv.qp = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_tokens, hp.n_head);
         lv.kp = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_tokens, hp.n_head_kv);
@@ -878,7 +868,7 @@ static void glm_block_tangent(ggml_context * ctx, const jlens_weights & m, int i
     ggml_tensor * silu = ggml_silu(ctx, gate);
     cur = ggml_swiglu_split(ctx, gate, up);
     if (lrp) {
-        // identity + half rule (the R-lens graph's 0.5 (g sig) up_detached + 0.5 silu_detached u): the transpose of
+        // identity + half rule (the R-lens graph's 0.5 g (sig up)_detached + 0.5 silu_detached u): the transpose of
         // its backward dg = 0.5 dy sig up, du = 0.5 dy silu
         dcur = ggml_add(ctx, ggml_scale(ctx, ggml_mul(ctx, ggml_mul(ctx, dgate, sig), up), 0.5f),
                              ggml_scale(ctx, ggml_mul(ctx, dup, silu), 0.5f));

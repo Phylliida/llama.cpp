@@ -518,7 +518,7 @@ int main(int argc, char ** argv) {
     if (!backend) die("backend init failed");
 
     jlens_model model;
-    if (!jlens_model_load(model_path.c_str(), buft, model)) die("model load failed");
+    if (!jlens_model_load(model_path.c_str(), buft, model, /*with_head=*/false)) die("model load failed");
     const int64_t n_embd  = model.hparams.n_embd;
     const int64_t n_layer = model.hparams.n_layer;
     if (fd_layer >= n_layer) die("--fd-check layer out of range");
@@ -657,9 +657,6 @@ int main(int argc, char ** argv) {
     jlens_forward dt;
     ggml_gallocr_t dt_galloc = nullptr;
     std::vector<ggml_tensor *> dt_rmsinv; // [n_layer * 4]
-    std::vector<ggml_tensor *> dt_sig;    // [n_layer]
-    std::vector<ggml_tensor *> dt_silu;   // [n_layer]
-    std::vector<ggml_tensor *> dt_up;     // [n_layer]
     if (lrp) {
         if (!jlens_build_forward_dt(model, n_tokens, dt, t_dt_one, t_dt_eps)) die("dt graph build failed");
         if (fd_block >= 1) ggml_set_output(dt.l_out[fd_block - 1]); // the fd-block reference input
@@ -681,19 +678,13 @@ int main(int argc, char ** argv) {
                 dt_rmsinv.push_back(t);
                 wire(lv.rms_inv[k], t); // leaf aliases the dt output storage
             }
-            snprintf(name, sizeof(name), "jlens_dt_%d_sig", il);
-            ggml_tensor * sg = ggml_graph_get_tensor(dt.gf, name);
+            snprintf(name, sizeof(name), "jlens_dt_%d_sigup", il);
+            ggml_tensor * su = ggml_graph_get_tensor(dt.gf, name);
             snprintf(name, sizeof(name), "jlens_dt_%d_silu", il);
             ggml_tensor * sl = ggml_graph_get_tensor(dt.gf, name);
-            snprintf(name, sizeof(name), "jlens_dt_%d_up", il);
-            ggml_tensor * u  = ggml_graph_get_tensor(dt.gf, name);
-            if (!sg || !sl || !u) die("dt sig/silu/up output missing");
-            dt_sig.push_back(sg);
-            dt_silu.push_back(sl);
-            dt_up.push_back(u);
-            wire(lv.sig_gate,  sg);
+            if (!su || !sl) die("dt sigup/silu output missing");
+            wire(lv.sig_up,    su);
             wire(lv.silu_gate, sl);
-            wire(lv.up,        u);
             ggml_tensor * lat[4] = { lv.qp, lv.kp, lv.vt, lv.P };
             const char *  suf[4] = { "qp", "kp", "vt", "P" };
             for (int k = 0; k < 4; ++k) {
