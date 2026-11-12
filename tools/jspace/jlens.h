@@ -13,6 +13,7 @@
 #include "gguf.h"
 
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -60,6 +61,25 @@ struct jlens_model : public jlens_weights {
     ggml_tensor * get(const std::string & name) const override;
 };
 
+// lens kind recorded in a .jlns accumulator's config trailer by jlens-fit: 0 J-lens, 1 R-lens, 2 S-lens, 3 K-lens,
+// -1 if not recorded (older files). Readers that take h_l -> h_L transports (J/R) must refuse 2 and 3, which map the
+// input embeddings to h_l. Leaves the file position at the start of the matrix data (byte 32).
+inline int jlens_file_kind(FILE * f, int64_t n_embd, int64_t n_layer) {
+    int kind = -1;
+    if (fseek(f, 32 + (long) (n_layer * n_embd * n_embd * 4), SEEK_SET) == 0) {
+        uint32_t tmagic = 0;
+        int32_t  fields[4];
+        uint64_t next_chunk;
+        int32_t  k;
+        if (fread(&tmagic, 4, 1, f) == 1 && tmagic == 0x544C4E53 && fread(fields, 4, 4, f) == 4 &&
+            fread(&next_chunk, 8, 1, f) == 1 && fread(&k, 4, 1, f) == 1) {
+            kind = k;
+        }
+    }
+    fseek(f, 32, SEEK_SET);
+    return kind;
+}
+
 // load GGUF, create tensors in the given backend buffer type (e.g. CUDA), upload data
 bool jlens_model_load(const char * path, ggml_backend_buffer_type_t buft, jlens_model & out);
 void jlens_model_free(jlens_model & m);
@@ -73,6 +93,7 @@ struct jlens_forward {
     ggml_tensor * mask   = nullptr; // f32 [n_tokens, n_tokens] input, causal 0/-INF
 
     ggml_tensor * zero_pad = nullptr; // scalar f32 param leaf (grads_needed coverage hack, value 0)
+    ggml_tensor * inp_embd = nullptr; // [n_embd, n_tokens] the input embeddings as the graph sees them (grad: d/d(embeddings))
     ggml_tensor * perturb  = nullptr; // f32 [n_embd, n_tokens] additive input at block perturb_layer output
 
     std::vector<ggml_tensor *> l_out;   // per-block residual outputs [n_embd, n_tokens]
@@ -112,6 +133,10 @@ bool jlens_build_forward(const jlens_weights & m, int n_tokens, bool with_grad_f
 //   jlens_dt_<il>_sig         [n_ff, n_tokens]  sigmoid(gate)
 //   jlens_dt_<il>_silu        [n_ff, n_tokens]  silu(gate)
 //   jlens_dt_<il>_up          [n_ff, n_tokens]
+//   jlens_dt_<il>_qp          [n_embd_head, n_tokens, n_head]     roped queries, heads last
+//   jlens_dt_<il>_kp          [n_embd_head, n_tokens, n_head_kv]  roped keys, heads last
+//   jlens_dt_<il>_vt          [n_tokens, n_embd_head, n_head_kv]  values, transposed
+//   jlens_dt_<il>_P           [n_kv, n_q, n_head]                 attention probabilities
 // dt_one/dt_eps: [1] f32 constant leaves (1.0, norm_eps) owned by the caller.
 //
 // jlens_build_forward_lrp builds the same network with the LRP rules baked in as
@@ -119,12 +144,23 @@ bool jlens_build_forward(const jlens_weights & m, int n_tokens, bool with_grad_f
 //   rms_norm(x)*w  -> (x * rms_inv_leaf) * w                 (LN-rule)
 //   swiglu(g, u)   -> 0.5*(g*sig_leaf)*up_detached + 0.5*silu_leaf*u
 //                                                        (identity + half rule)
-// The forward value is identical. All other ops keep their ordinary backward.
+//   attention      -> its first-order expansion around the dt q, k, v, P (true derivative):
+//                     s = scale (kp_d . (q - q_d) + (k - k_d) . qp_d), P = P_d + (s - sum_kv P_d s) P_d,
+//                     out = vt_d P + (v - v_d) P_d
+// The graph is affine in its live tensors with every coefficient a dt leaf, so the backward is linearized at the
+// dt (true) forward exactly. That matters: this graph's forward values (different ops: x * rms_inv * w, the split
+// MLP) equal dt's only up to rounding, and MMQ's 8-bit activation rounding blows few-ULP differences up to the
+// rounding-step level (as between any two forwards that round differently, e.g. two batch shapes): 0.5% by block 1,
+// ~1.3% after. Attention linearized at those values was 1.5-3.5% (17% without TF32) off the S-lens transpose.
 struct jlens_lrp_leaves {
     ggml_tensor * rms_inv[4] = {}; // [1, n_tokens], one per norm site
     ggml_tensor * sig_gate   = nullptr; // [n_ff, n_tokens]
     ggml_tensor * silu_gate  = nullptr; // [n_ff, n_tokens]
     ggml_tensor * up         = nullptr; // [n_ff, n_tokens]
+    ggml_tensor * qp         = nullptr; // [n_embd_head, n_tokens, n_head]
+    ggml_tensor * kp         = nullptr; // [n_embd_head, n_tokens, n_head_kv]
+    ggml_tensor * vt         = nullptr; // [n_tokens, n_embd_head, n_head_kv]
+    ggml_tensor * P          = nullptr; // [n_tokens, n_tokens, n_head]
 };
 
 struct jlens_lrp_forward : jlens_forward {
@@ -134,6 +170,27 @@ struct jlens_lrp_forward : jlens_forward {
 bool jlens_build_forward_dt (const jlens_weights & m, int n_tokens, jlens_forward & out,
                              ggml_tensor * dt_one, ggml_tensor * dt_eps);
 bool jlens_build_forward_lrp(const jlens_weights & m, int n_tokens, jlens_lrp_forward & out);
+
+// S-lens / K-lens (forward mode): the GLM-4 forward with a forward-mode tangent carried alongside, so one pass gives
+// d l_out[il] / d(embeddings) . V at every block. The tangent seed dembd [n_embd, n_tokens * n_batch] holds n_batch
+// directions for the same tokens (direction b in columns [b n_tokens, (b + 1) n_tokens)); primal tensors indexed by
+// position broadcast over them by tiling. lrp: the R-lens rules (norm scale held constant; SwiGLU identity + half
+// rule), so the map is exactly the transpose of the jlens_build_forward_lrp backward (the S-lens); otherwise true
+// derivatives, the transpose of the jlens_build_forward backward (the K-lens). Attention takes its true derivative in
+// both, as those graphs do. one: [1, n_tokens] f32 ones, eps: [1] f32 norm_eps (caller-owned constants).
+struct jlens_tangent_forward {
+    ggml_context * gctx = nullptr;
+    ggml_cgraph  * gf   = nullptr;
+    ggml_tensor * tokens = nullptr; // i32 [n_tokens]
+    ggml_tensor * pos    = nullptr; // i32 [n_tokens]
+    ggml_tensor * pos_b  = nullptr; // i32 [n_tokens * n_batch]: pos tiled n_batch times (rope on the tangents)
+    ggml_tensor * mask   = nullptr; // f32 [n_tokens, n_tokens] causal 0/-INF
+    ggml_tensor * dembd  = nullptr; // f32 [n_embd, n_tokens * n_batch] tangent seed at the input embeddings
+    std::vector<ggml_tensor *> dl_out; // per block: tangent of its output [n_embd, n_tokens * n_batch] (marked outputs)
+};
+
+bool jlens_build_forward_tangent(const jlens_weights & m, int n_tokens, int n_batch, bool lrp,
+                                 ggml_tensor * one, ggml_tensor * eps, jlens_tangent_forward & out);
 
 // steering-vector optimization graph: forward with a learnable vector v [n_embd] added to every
 // position after block steer_layer, full head, and a soft-label cross-entropy loss against

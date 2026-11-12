@@ -139,9 +139,13 @@ static ggml_tensor * glm_block(ggml_context * ctx, const jlens_weights & m, int 
         ggml_tensor * qp = ggml_permute(ctx, q, 0, 2, 1, 3);
         ggml_tensor * kp = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));
 
-        // attention scores [n_kv, n_q, n_head] (k broadcast 2 -> 48 heads)
-        ggml_tensor * kq = ggml_mul_mat(ctx, kp, qp);
-        ggml_prec_set_acc(kq, GGML_PREC_F32); // matches llama-graph.cpp's GLM4 handling
+        // attention scores [n_kv, n_q, n_head] (k broadcast 2 -> 48 heads); the LRP graph expands around the dt ones
+        GGML_ASSERT(!(lrp && ckv));
+        ggml_tensor * kq = nullptr;
+        if (!lrp) {
+            kq = ggml_mul_mat(ctx, kp, qp);
+            ggml_prec_set_acc(kq, GGML_PREC_F32); // matches llama-graph.cpp's GLM4 handling
+        }
 
         // now mode: each query sees the frozen keys/values, except its own key/value, which is live.
         // The diagonal terms add q.(k_live - k_frozen) and p_ii (v_live - v_frozen): value ~0, but
@@ -157,14 +161,36 @@ static ggml_tensor * glm_block(ggml_context * ctx, const jlens_weights & m, int 
             // diagonal of kq: element (a + i, i, h), so row stride nb[1] + nb[0]
             kq = ggml_acc(ctx, kq, s_self, kq->nb[1] + kq->nb[0], kq->nb[2], kq->nb[3], a_off * kq->nb[0]);
         }
-        kq = ggml_soft_max_ext(ctx, kq, mask, kq_scale, /*max_bias=*/0.0f);
-
         // weighted values: [n_embd_head, n_q, n_head]
         // nb: build vt with a single permute+cont from v. A cont->transpose->cont chain
         // (or cont+mul_mat on a transposed view) makes the backward pass hand a
         // non-contiguous grad view to a CONT node, which ggml asserts against.
         ggml_tensor * vt  = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3)); // [n_kv, n_embd_head, n_head_kv]
-        kqv = ggml_mul_mat(ctx, vt, kq);                        // [n_embd_head, n_q, n_head]
+        if (lrp) {
+            // first-order expansion around the dt forward's q, k, v, P (see jlens.h): the backward reads only leaves
+            ggml_tensor * s = ggml_scale(ctx, ggml_add(ctx,
+                    ggml_mul_mat(ctx, lrp->kp, ggml_sub(ctx, qp, lrp->qp)),
+                    ggml_mul_mat(ctx, ggml_sub(ctx, kp, lrp->kp), lrp->qp)), kq_scale);       // [n_kv, n_q, n_head]
+            ggml_tensor * Pm = ggml_sum_rows(ctx, ggml_mul(ctx, s, lrp->P));                  // [1, n_q, n_head]
+            // explicit repeat: the SUB backward does not reduce a broadcast operand
+            ggml_tensor * P  = ggml_add(ctx, lrp->P, ggml_mul(ctx, ggml_sub(ctx, s, ggml_repeat(ctx, Pm, s)), lrp->P));
+            kqv = ggml_add(ctx, ggml_mul_mat(ctx, lrp->vt, P), ggml_mul_mat(ctx, ggml_sub(ctx, vt, lrp->vt), lrp->P));
+        } else {
+            kq = ggml_soft_max_ext(ctx, kq, mask, kq_scale, /*max_bias=*/0.0f);
+            if (dt_src) {
+                // the point the LRP graph's attention is expanded around
+                ggml_tensor * outs[4] = { ggml_cont(ctx, qp), kp, vt, kq };
+                const char * suf[4] = { "qp", "kp", "vt", "P" };
+                for (int i = 0; i < 4; ++i) {
+                    char name[64];
+                    snprintf(name, sizeof(name), "jlens_dt_%d_%s", il, suf[i]);
+                    ggml_set_name(outs[i], name);
+                    ggml_set_output(outs[i]);
+                    dt_src->push_back(outs[i]);
+                }
+            }
+            kqv = ggml_mul_mat(ctx, vt, kq);                    // [n_embd_head, n_q, n_head]
+        }
         if (diag) {
             ggml_tensor * v_fz = ggml_view_3d(ctx, ckv->v_kv, n_embd_head, n_head_kv, n_tokens,
                                               ckv->v_kv->nb[1], ckv->v_kv->nb[2], a_off * ckv->v_kv->nb[2]);
@@ -315,6 +341,7 @@ bool jlens_build_forward(const jlens_weights & m, int n_tokens, bool with_grad_f
         ggml_set_name(out.zero_pad, "jlens_zero_pad");
         ggml_set_param(out.zero_pad);
         inpL = ggml_add(ctx, inpL, out.zero_pad);
+        out.inp_embd = inpL;
     }
 
     out.l_out.resize(hp.n_layer, nullptr);
@@ -459,8 +486,8 @@ bool jlens_build_forward_dt(const jlens_weights & m, int n_tokens, jlens_forward
                             ggml_tensor * dt_one, ggml_tensor * dt_eps) {
     const auto & hp = m.hparams;
 
-    const int    gsize    = hp.n_layer * 96;   // in-graph transforms add ~22 nodes/layer
-    const int    n_tensors= hp.n_layer * 96;
+    const int    gsize    = hp.n_layer * 104;  // in-graph transforms add ~27 nodes/layer
+    const int    n_tensors= hp.n_layer * 104;
     const size_t ctx_size = (size_t) n_tensors * ggml_tensor_overhead() + ggml_graph_overhead_custom(gsize, false);
     struct ggml_init_params iparams = { ctx_size, nullptr, /*no_alloc=*/true };
     out.gctx = ggml_init(iparams);
@@ -518,8 +545,8 @@ bool jlens_build_forward_dt(const jlens_weights & m, int n_tokens, jlens_forward
 bool jlens_build_forward_lrp(const jlens_weights & m, int n_tokens, jlens_lrp_forward & out) {
     const auto & hp = m.hparams;
 
-    const int    gsize    = hp.n_layer * 256;
-    const int    n_tensors= hp.n_layer * 236;
+    const int    gsize    = hp.n_layer * 288;
+    const int    n_tensors= hp.n_layer * 272;
     const size_t ctx_size = (size_t) n_tensors * ggml_tensor_overhead() + ggml_graph_overhead_custom(gsize, true);
     struct ggml_init_params iparams = { ctx_size, nullptr, /*no_alloc=*/true };
     out.gctx = ggml_init(iparams);
@@ -546,6 +573,7 @@ bool jlens_build_forward_lrp(const jlens_weights & m, int n_tokens, jlens_lrp_fo
     ggml_set_name(out.zero_pad, "jlens_zero_pad");
     ggml_set_param(out.zero_pad);
     inpL = ggml_add(ctx, inpL, out.zero_pad);
+    out.inp_embd = inpL;
 
     out.leaves.resize(hp.n_layer);
     out.l_out.resize(hp.n_layer, nullptr);
@@ -566,6 +594,15 @@ bool jlens_build_forward_lrp(const jlens_weights & m, int n_tokens, jlens_lrp_fo
         snprintf(name, sizeof(name), "jlens_lrp_%d_sig",  il); ggml_set_name(lv.sig_gate,  name); ggml_set_input(lv.sig_gate);
         snprintf(name, sizeof(name), "jlens_lrp_%d_silu", il); ggml_set_name(lv.silu_gate, name); ggml_set_input(lv.silu_gate);
         snprintf(name, sizeof(name), "jlens_lrp_%d_up",   il); ggml_set_name(lv.up,        name); ggml_set_input(lv.up);
+        const int64_t D = hp.n_embd_head;
+        lv.qp = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_tokens, hp.n_head);
+        lv.kp = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, D, n_tokens, hp.n_head_kv);
+        lv.vt = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_tokens, D, hp.n_head_kv);
+        lv.P  = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_tokens, n_tokens, hp.n_head);
+        snprintf(name, sizeof(name), "jlens_lrp_%d_qp", il); ggml_set_name(lv.qp, name); ggml_set_input(lv.qp);
+        snprintf(name, sizeof(name), "jlens_lrp_%d_kp", il); ggml_set_name(lv.kp, name); ggml_set_input(lv.kp);
+        snprintf(name, sizeof(name), "jlens_lrp_%d_vt", il); ggml_set_name(lv.vt, name); ggml_set_input(lv.vt);
+        snprintf(name, sizeof(name), "jlens_lrp_%d_P",  il); ggml_set_name(lv.P,  name); ggml_set_input(lv.P);
 
         ggml_tensor * cur = glm_block(ctx, m, il, n_tokens, inpL, out.pos, out.mask,
                                       /*use_flash_attn=*/false, &lv, nullptr);
@@ -730,6 +767,179 @@ bool jlens_build_chunk_forward(const jlens_weights & m, int64_t a, int n_tokens,
         out.k_live[il] = ckv.k_live;
         out.v_live[il] = ckv.v_live;
         out.l_out[il]  = inpL;
+    }
+    return true;
+}
+
+// one GLM-4 block, primal and forward-mode tangent together (see jlens_build_forward_tangent). x: [n_embd, n];
+// dx: [n_embd, n * nb]. The primal is the R-lens graph's forward (norms as x r w with r computed as its dt graph does).
+static void glm_block_tangent(ggml_context * ctx, const jlens_weights & m, int il, int n, int nb, bool lrp,
+                              ggml_tensor * x, ggml_tensor * dx, ggml_tensor * pos, ggml_tensor * pos_b,
+                              ggml_tensor * mask, ggml_tensor * one, ggml_tensor * eps,
+                              ggml_tensor ** y_out, ggml_tensor ** dy_out) {
+    const auto & hp = m.hparams;
+    const int64_t n_embd    = hp.n_embd;
+    const int64_t n_head    = hp.n_head;
+    const int64_t n_head_kv = hp.n_head_kv;
+    const int64_t D         = hp.n_embd_head;
+    const int64_t n_ff      = hp.n_ff;
+    const float   kq_scale  = 1.0f / sqrtf((float) D);
+
+    // rms norm site: y = rms_norm(x) w (the op the R-lens dt graph uses, so the primal, and with it the point the map
+    // is linearized at, is that graph's forward bit for bit); r = 1/sqrt(mean(x^2) + eps) as the dt graph computes it.
+    // Tangent: LN-rule dx r w (r held constant), or the true derivative (dx r - x r^3 mean(x dx)) w
+    auto norm = [&](ggml_tensor * xp, ggml_tensor * dxp, ggml_tensor * w, ggml_tensor ** yp, ggml_tensor ** dyp) {
+        ggml_tensor * r = ggml_div(ctx, one, ggml_sqrt(ctx, ggml_add(ctx, ggml_mean(ctx, ggml_sqr(ctx, xp)), eps))); // [1, n]
+        *yp = ggml_mul(ctx, ggml_rms_norm(ctx, xp, hp.norm_eps), w);
+        ggml_tensor * d = ggml_mul(ctx, dxp, r); // r tiles over the directions
+        if (!lrp) {
+            ggml_tensor * md = ggml_mean(ctx, ggml_mul(ctx, dxp, xp));        // [1, n nb]
+            ggml_tensor * s  = ggml_mul(ctx, md, ggml_mul(ctx, ggml_mul(ctx, r, r), r));
+            d = ggml_sub(ctx, d, ggml_mul(ctx, ggml_repeat(ctx, xp, dxp), s));
+        }
+        *dyp = ggml_mul(ctx, d, w);
+    };
+    // weight matmuls on tangents: an F16 activation operand sends ggml-cuda to cuBLAS (weights dequantized), and F32
+    // precision makes that an f32-input GEMM (cublasSgemm; TF32 tensor-core math, which the fork's cuBLAS handles
+    // enable, like the backward's out_prod). The default path (MMQ) rounds the activations to 8-bit blocks, which the
+    // tangent's small differences do not survive: 2-7% relative noise by block 5-59 (linearity test), vs ~0.05% here
+    // Each column (one position of one direction) is scaled to unit rms before the f16 cast and the scale is put back
+    // on the output (the matmul is linear per column): tangents span orders of magnitude (xpos seeds add up over
+    // positions) and overflow f16 otherwise. Columns that are exactly zero (positions before every seeded source)
+    // stay zero through the tiny floor.
+    ggml_tensor * tiny = ggml_scale(ctx, eps, 1e-25f);
+    auto tmm = [&](ggml_tensor * w, ggml_tensor * t) {
+        ggml_tensor * r = ggml_sqrt(ctx, ggml_add(ctx, ggml_mean(ctx, ggml_sqr(ctx, t)), tiny)); // [1, cols]
+        ggml_tensor * y = ggml_mul_mat(ctx, w, ggml_cast(ctx, ggml_div(ctx, t, r), GGML_TYPE_F16));
+        ggml_prec_set_acc(y, GGML_PREC_F32);
+        return ggml_mul(ctx, y, r);
+    };
+    auto rope = [&](ggml_tensor * t, ggml_tensor * p) { // linear in t for fixed positions
+        return ggml_rope_ext(ctx, t, p, nullptr, hp.n_rot, /*mode=*/0, hp.n_ctx_train, hp.rope_freq_base,
+                             /*freq_scale=*/1.0f, /*ext_factor=*/0.0f, /*attn_factor=*/1.0f, 32.0f, 1.0f);
+    };
+
+    ggml_tensor * cur, * dcur;
+    norm(x, dx, m.blk("blk.%d.attn_norm.weight", il), &cur, &dcur);
+
+    ggml_tensor * wq = m.blk("blk.%d.attn_q.weight", il), * wk = m.blk("blk.%d.attn_k.weight", il), * wv = m.blk("blk.%d.attn_v.weight", il);
+    ggml_tensor * q  = rope(ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wq, cur),  D, n_head,    n), pos);
+    ggml_tensor * k  = rope(ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wk, cur),  D, n_head_kv, n), pos);
+    ggml_tensor * v  =      ggml_reshape_3d(ctx, ggml_mul_mat(ctx, wv, cur),  D, n_head_kv, n);
+    ggml_tensor * dq = rope(ggml_reshape_3d(ctx, tmm(wq, dcur), D, n_head,    n * nb), pos_b);
+    ggml_tensor * dk = rope(ggml_reshape_3d(ctx, tmm(wk, dcur), D, n_head_kv, n * nb), pos_b);
+    ggml_tensor * dv =      ggml_reshape_3d(ctx, tmm(wv, dcur), D, n_head_kv, n * nb);
+
+    // primal attention, exactly as glm_block (same ops and views; GQA by the mul_mat head broadcast)
+    ggml_tensor * qv = ggml_permute(ctx, q, 0, 2, 1, 3);                  // [D, n, H] view
+    ggml_tensor * qp = ggml_cont(ctx, qv);                                // contiguous copy for the tangent's q . dk
+    ggml_tensor * kp = ggml_cont(ctx, ggml_permute(ctx, k, 0, 2, 1, 3));  // [D, n, Hkv]
+    ggml_tensor * kq = ggml_mul_mat(ctx, kp, qv);                         // [n_kv, n_q, H]
+    ggml_prec_set_acc(kq, GGML_PREC_F32);
+    ggml_tensor * P  = ggml_soft_max_ext(ctx, kq, mask, kq_scale, 0.0f);
+    ggml_tensor * vt = ggml_cont(ctx, ggml_permute(ctx, v, 1, 2, 0, 3));  // [n_kv, D, Hkv]
+    ggml_tensor * kqv = ggml_mul_mat(ctx, vt, P);                         // [D, n_q, H]
+    kqv = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, kqv, 0, 2, 1, 3)), n_embd, n);
+
+    // its tangent (true derivative): ds = scale (k . dq + dk . q), dP = P (ds - sum_kv P ds), d(out) = v dP + dv P
+    ggml_tensor * dqp = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, dq, D, n_head, n, nb), 0, 2, 1, 3)); // [D, n, H, nb]
+    ggml_tensor * dke = gqa_expand(ctx, dk, n_head);                                                               // [D, H, n nb]
+    ggml_tensor * dkp = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, dke, D, n_head, n, nb), 0, 2, 1, 3)); // [D, n, H, nb]
+    ggml_tensor * ds1 = ggml_mul_mat(ctx, kp, dqp);                                            // [n_kv, n_q, H, nb]
+    ggml_tensor * ds2 = ggml_cont(ctx, ggml_permute(ctx, ggml_mul_mat(ctx, qp, dkp), 1, 0, 2, 3)); // [n_kv, n_q, H, nb]
+    ggml_prec_set_acc(ds1, GGML_PREC_F32);
+    ggml_tensor * ds  = ggml_scale(ctx, ggml_add(ctx, ds1, ds2), kq_scale);
+    ggml_tensor * dP  = ggml_mul(ctx, ggml_sub(ctx, ds, ggml_sum_rows(ctx, ggml_mul(ctx, ds, P))), P);
+    ggml_tensor * dvt = ggml_cont(ctx, ggml_permute(ctx, ggml_reshape_4d(ctx, dv, D, n_head_kv, n, nb), 1, 2, 0, 3)); // [n_kv, D, Hkv, nb]
+    ggml_tensor * dkqv = ggml_add(ctx, ggml_mul_mat(ctx, vt, dP), ggml_mul_mat(ctx, dvt, ggml_repeat(ctx, P, dP))); // [D, n_q, H, nb]
+    dkqv = ggml_reshape_2d(ctx, ggml_cont(ctx, ggml_permute(ctx, dkqv, 0, 2, 1, 3)), n_embd, n * nb);
+
+    ggml_tensor * wo = m.blk("blk.%d.attn_output.weight", il);
+    cur  = ggml_mul_mat(ctx, wo, kqv);
+    ggml_prec_set_acc(cur, GGML_PREC_F32);
+    dcur = tmm(wo, dkqv);
+
+    // post-attention norm, residual
+    ggml_tensor * a, * da;
+    norm(cur, dcur, m.blk("blk.%d.post_attention_norm.weight", il), &a, &da);
+    ggml_tensor * ffn_inp = ggml_add(ctx, a, x);
+    ggml_tensor * dffn    = ggml_add(ctx, da, dx);
+
+    // MLP: gate|up, swiglu, down
+    norm(ffn_inp, dffn, m.blk("blk.%d.ffn_norm.weight", il), &cur, &dcur);
+    ggml_tensor * wu = m.blk("blk.%d.ffn_up.weight", il);
+    ggml_tensor * up_out  = ggml_mul_mat(ctx, wu, cur);   // [2 n_ff, n]
+    ggml_tensor * dup_out = tmm(wu, dcur);                // [2 n_ff, n nb]
+    ggml_tensor * gate  = ggml_cont(ctx, ggml_view_2d(ctx, up_out,  n_ff, n,      up_out->nb[1],  0));
+    ggml_tensor * up    = ggml_cont(ctx, ggml_view_2d(ctx, up_out,  n_ff, n,      up_out->nb[1],  n_ff * up_out->nb[0]));
+    ggml_tensor * dgate = ggml_cont(ctx, ggml_view_2d(ctx, dup_out, n_ff, n * nb, dup_out->nb[1], 0));
+    ggml_tensor * dup   = ggml_cont(ctx, ggml_view_2d(ctx, dup_out, n_ff, n * nb, dup_out->nb[1], n_ff * dup_out->nb[0]));
+    ggml_tensor * sig  = ggml_sigmoid(ctx, gate);
+    ggml_tensor * silu = ggml_silu(ctx, gate);
+    cur = ggml_swiglu_split(ctx, gate, up);
+    if (lrp) {
+        // identity + half rule (the R-lens graph's 0.5 (g sig) up_detached + 0.5 silu_detached u): the transpose of
+        // its backward dg = 0.5 dy sig up, du = 0.5 dy silu
+        dcur = ggml_add(ctx, ggml_scale(ctx, ggml_mul(ctx, ggml_mul(ctx, dgate, sig), up), 0.5f),
+                             ggml_scale(ctx, ggml_mul(ctx, dup, silu), 0.5f));
+    } else {
+        // d(silu(g) u) = silu'(g) u dg + silu(g) du, silu' = sig + silu - silu sig
+        ggml_tensor * dsilu = ggml_add(ctx, sig, ggml_sub(ctx, silu, ggml_mul(ctx, silu, sig)));
+        dcur = ggml_add(ctx, ggml_mul(ctx, ggml_mul(ctx, dgate, dsilu), up), ggml_mul(ctx, dup, silu));
+    }
+    ggml_tensor * wd = m.blk("blk.%d.ffn_down.weight", il);
+    cur  = ggml_mul_mat(ctx, wd, cur);
+    ggml_prec_set_acc(cur, GGML_PREC_F32);
+    dcur = tmm(wd, dcur);
+
+    // post-MLP norm, residual
+    norm(cur, dcur, m.blk("blk.%d.post_ffw_norm.weight", il), &a, &da);
+    *y_out  = ggml_add(ctx, a, ffn_inp);
+    *dy_out = ggml_add(ctx, da, dffn);
+}
+
+bool jlens_build_forward_tangent(const jlens_weights & m, int n_tokens, int n_batch, bool lrp,
+                                 ggml_tensor * one, ggml_tensor * eps, jlens_tangent_forward & out) {
+    const auto & hp = m.hparams;
+    if (n_batch < 1) return false;
+    const int    gsize     = hp.n_layer * 320; // ~180 nodes per block with the LN-rule, ~210 with true norm derivatives
+    const int    n_tensors = hp.n_layer * 320;
+    const size_t ctx_size  = (size_t) n_tensors * ggml_tensor_overhead() + ggml_graph_overhead_custom(gsize, false);
+    struct ggml_init_params iparams = { ctx_size, nullptr, /*no_alloc=*/true };
+    out.gctx = ggml_init(iparams);
+    ggml_context * ctx = out.gctx;
+    out.gf = ggml_new_graph_custom(ctx, gsize, /*grads=*/false);
+
+    out.tokens = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+    ggml_set_name(out.tokens, "jlens_tokens");
+    ggml_set_input(out.tokens);
+    out.pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+    ggml_set_name(out.pos, "jlens_pos");
+    ggml_set_input(out.pos);
+    out.pos_b = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, (int64_t) n_tokens * n_batch);
+    ggml_set_name(out.pos_b, "jlens_pos_b");
+    ggml_set_input(out.pos_b);
+    out.mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_tokens, n_tokens);
+    ggml_set_name(out.mask, "jlens_mask");
+    ggml_set_input(out.mask);
+    out.dembd = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hp.n_embd, (int64_t) n_tokens * n_batch);
+    ggml_set_name(out.dembd, "jlens_dembd");
+    ggml_set_input(out.dembd);
+
+    ggml_tensor * x  = ggml_get_rows(ctx, m.get("token_embd.weight"), out.tokens); // [n_embd, n_tokens]
+    ggml_tensor * dx = out.dembd;
+    out.dl_out.resize(hp.n_layer, nullptr);
+    for (int il = 0; il < hp.n_layer; ++il) {
+        ggml_tensor * y, * dy;
+        glm_block_tangent(ctx, m, il, n_tokens, n_batch, lrp, x, dx, out.pos, out.pos_b, out.mask, one, eps, &y, &dy);
+        char name[64];
+        snprintf(name, sizeof(name), "jlens_dl_out_%d", il);
+        ggml_set_name(dy, name);
+        ggml_set_output(dy);
+        ggml_build_forward_expand(out.gf, dy);
+        out.dl_out[il] = dy;
+        x  = y;
+        dx = dy;
     }
     return true;
 }

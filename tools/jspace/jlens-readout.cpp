@@ -97,6 +97,10 @@ int main(int argc, char ** argv) {
     fprintf(stderr, "jlens-readout: %lld layers x [%lld x %lld], %llu probes, %llu positions\n",
             (long long) n_layer, (long long) n_embd, (long long) n_embd,
             (unsigned long long) n_probes, (unsigned long long) n_positions);
+    {
+        const int kind = jlens_file_kind(f, n_embd, n_layer);
+        if (kind == 2 || kind == 3) die("this is an S/K-lens file (input embeddings -> h_l), not a J/R-lens transport");
+    }
     std::vector<std::vector<float>> J(n_layer, std::vector<float>((size_t) n_embd * n_embd));
     // J = M / n_positions: each probe contributes n_valid rank-1 samples (valid
     // source positions), so the positions counter already spans all probes
