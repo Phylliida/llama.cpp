@@ -1401,8 +1401,10 @@ struct batched_mul_mat_traits<GGML_TYPE_F16> {
     static inline auto convert_nc(ggml_type src_type) { return ggml_get_to_fp16_nc_cuda(src_type); }
 };
 
+// f16_f32acc: F16 inputs with F32 accumulation and output (compute_type F16 only)
 template<ggml_type compute_type>
-static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
+static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst,
+                                          bool f16_f32acc = false) {
     using traits = batched_mul_mat_traits<compute_type>;
     using cuda_t = typename traits::cuda_type;
 
@@ -1505,7 +1507,7 @@ static void ggml_cuda_mul_mat_cublas_impl(ggml_backend_cuda_context & ctx, const
     const int cc = ggml_cuda_info().devices[ctx.device].cc;
     bool prefer_f32_output = false;
     if (compute_type == GGML_TYPE_F16) {
-        prefer_f32_output = cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
+        prefer_f32_output = f16_f32acc || cc == GGML_CUDA_CC_VOLTA || GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_CDNA(cc);
     } else if (compute_type == GGML_TYPE_BF16) {
         prefer_f32_output = !GGML_CUDA_CC_IS_RDNA3(cc) && !GGML_CUDA_CC_IS_CDNA(cc);
     }
@@ -1630,8 +1632,19 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             compute_type = GGML_TYPE_F32;
         }
     }
+    // F32 precision with an F16 activation operand (the jspace tangent matmuls, whose activations are already rounded
+    // to F16): F16 inputs on the tensor cores with F32 accumulation and output. As precise as the F32 path, whose
+    // TF32 tensor-core math also keeps 10 mantissa bits, and twice the throughput; every other F32-precision matmul
+    // keeps the F32 path
+    bool f16_f32acc = false;
     if (dst->op_params[0] == GGML_PREC_F32) {
-        compute_type = GGML_TYPE_F32;
+        if (src1->type == GGML_TYPE_F16 && (ggml_is_quantized(src0->type) || src0->type == GGML_TYPE_F16) &&
+                fast_fp16_hardware_available(cc) && GGML_CUDA_CC_IS_NVIDIA(cc)) {
+            compute_type = GGML_TYPE_F16;
+            f16_f32acc = true;
+        } else {
+            compute_type = GGML_TYPE_F32;
+        }
     }
 
     const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
@@ -1659,7 +1672,7 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
             ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_BF16>(ctx, src0, src1, dst);
             break;
         case GGML_TYPE_F16:
-            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst);
+            ggml_cuda_mul_mat_cublas_impl<GGML_TYPE_F16>(ctx, src0, src1, dst, f16_f32acc);
             break;
         default:
             GGML_ABORT("fatal error");

@@ -201,7 +201,8 @@ struct jlens_tangent_forward {
 // sums); dl_out is then not an output
 bool jlens_build_forward_tangent(const jlens_weights & m, int n_tokens, int n_batch, bool lrp,
                                  ggml_tensor * one, ggml_tensor * eps, jlens_tangent_forward & out,
-                                 ggml_tensor * sel = nullptr, bool reduce_mid = false);
+                                 ggml_tensor * sel = nullptr, bool reduce_mid = false, int n_blocks = -1);
+// n_blocks: build only blocks [0, n_blocks) (-1: all); dl_out / dl_mid / red_* then have n_blocks entries
 
 // steering-vector optimization graph: forward with a learnable vector v [n_embd] added to every
 // position after block steer_layer, full head, and a soft-label cross-entropy loss against

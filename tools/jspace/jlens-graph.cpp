@@ -904,7 +904,7 @@ static void glm_block_tangent(ggml_context * ctx, const jlens_weights & m, int i
 
 bool jlens_build_forward_tangent(const jlens_weights & m, int n_tokens, int n_batch, bool lrp,
                                  ggml_tensor * one, ggml_tensor * eps, jlens_tangent_forward & out,
-                                 ggml_tensor * sel, bool reduce_mid) {
+                                 ggml_tensor * sel, bool reduce_mid, int n_blocks) {
     const auto & hp = m.hparams;
     if (n_batch < 1) return false;
     const int    gsize     = hp.n_layer * 336; // ~180 nodes per block with the LN-rule, ~210 with true norm derivatives,
@@ -933,9 +933,10 @@ bool jlens_build_forward_tangent(const jlens_weights & m, int n_tokens, int n_ba
 
     ggml_tensor * x  = ggml_get_rows(ctx, m.get("token_embd.weight"), out.tokens); // [n_embd, n_tokens]
     ggml_tensor * dx = out.dembd;
-    out.dl_out.resize(hp.n_layer, nullptr);
-    out.dl_mid.resize(hp.n_layer, nullptr);
-    for (int il = 0; il < hp.n_layer; ++il) {
+    if (n_blocks < 0 || n_blocks > hp.n_layer) n_blocks = (int) hp.n_layer;
+    out.dl_out.resize(n_blocks, nullptr);
+    out.dl_mid.resize(n_blocks, nullptr);
+    for (int il = 0; il < n_blocks; ++il) {
         ggml_tensor * y, * dy, * dmid;
         glm_block_tangent(ctx, m, il, n_tokens, n_batch, lrp, x, dx, out.pos, out.pos_b, out.mask, one, eps, &y, &dy,
                           &dmid);

@@ -308,21 +308,21 @@ struct tangent_setup {
 // the fit's one-time check of the reduction); that also frees the ~3 GB the 61 kept tangents take at 16 directions
 static void tangent_init(const jlens_model & model, ggml_backend_buffer_type_t buft, int n_tokens, int nb, bool lrp,
                          tangent_setup & ts, const std::vector<int> & sites = { 0 }, bool basis = false,
-                         int skip_first = 0) {
-    const int64_t n_layer = model.hparams.n_layer;
+                         int skip_first = 0, int n_blocks = -1) {
     ggml_init_params ip = { 16 * ggml_tensor_overhead(), nullptr, true };
     ggml_context * cctx = ggml_init(ip);
     ts.one = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, 1, n_tokens);
     ts.eps = ggml_new_tensor_1d(cctx, GGML_TYPE_F32, 1);
     if (basis) ts.sel = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, nb, (int64_t) n_tokens * nb);
     const bool has_mid = std::find(sites.begin(), sites.end(), 1) != sites.end();
-    if (!jlens_build_forward_tangent(model, n_tokens, nb, lrp, ts.one, ts.eps, ts.tf, ts.sel, has_mid))
+    if (!jlens_build_forward_tangent(model, n_tokens, nb, lrp, ts.one, ts.eps, ts.tf, ts.sel, has_mid, n_blocks))
         die("tangent graph build failed");
+    const int64_t n_built = (int64_t) ts.tf.dl_out.size();
     ts.red.assign(sites.size(), {});
     for (size_t k = 0; k < sites.size(); ++k) {
         const auto & dl = sites[k] ? ts.tf.dl_mid : ts.tf.dl_out;
-        for (int64_t il = 0; il < n_layer; ++il)
-            if (!basis || il == 0 || il == n_layer - 1) ggml_set_output(dl[il]);
+        for (int64_t il = 0; il < n_built; ++il)
+            if (!basis || il == 0 || il == n_built - 1) ggml_set_output(dl[il]);
         if (basis) ts.red[k] = sites[k] ? ts.tf.red_mid : ts.tf.red_out;
     }
     ts.ictx = cctx;
@@ -369,6 +369,7 @@ struct tangent_fit_params {
     int  n_tokens = 0, n_chunks = 0, stride = 0, start_chunk = 0, save_every = 50;
     int  n_probes = 8, nb = 8, seed = 42, skip_first = 16, n_threads = 1, shard = 0, n_shards = 1;
     bool xpos = false, lrp = true, extend = false, from_file = false, mid = false, basis = false;
+    int  max_block = -1; // --max-block: fit blocks [0, max_block] only (-1: all)
     std::string out_path, in_path;
 };
 
@@ -389,8 +390,9 @@ static int fit_tangent(const jlens_model & model, ggml_backend_t backend, ggml_b
     acc_sites A;
     A.init(p.mid, n_embd, n_layer);
     tangent_setup ts;
-    tangent_init(model, buft, n_tokens, nb, p.lrp, ts, A.sites, p.basis, p.skip_first);
+    tangent_init(model, buft, n_tokens, nb, p.lrp, ts, A.sites, p.basis, p.skip_first, p.max_block < 0 ? -1 : p.max_block + 1);
     if (!p.from_file) ggml_backend_tensor_set(ts.tf.tokens, p.ids.data(), 0, n_tokens * sizeof(int32_t));
+    const int nbk = (int) ts.tf.dl_out.size(); // blocks fitted (the file keeps all n_layer, zero above)
 
     // random probing, the accumulator update for a whole pass: P = out_prod(D_l, V) = sum over the nb directions and
     // all positions of D_l(:,k) V(:,k)^T; V is zero outside the valid positions, which also drops invalid targets.
@@ -413,7 +415,8 @@ static int fit_tangent(const jlens_model & model, ggml_backend_t backend, ggml_b
     }
 
     acc_config cfg;
-    cfg.skip_first = p.skip_first; cfg.xpos = p.xpos ? 1 : 0; cfg.target_layer = -1; cfg.n_tokens = n_tokens;
+    cfg.skip_first = p.skip_first; cfg.xpos = p.xpos ? 1 : 0; cfg.n_tokens = n_tokens;
+    cfg.target_layer = nbk < n_layer ? nbk - 1 : -1; // S/K: the last fitted block, -1 for all
     cfg.kind = p.lrp ? 2 : 3;
     cfg.shard = p.shard; cfg.n_shards = p.n_shards;
     int start_chunk = p.start_chunk;
@@ -422,6 +425,7 @@ static int fit_tangent(const jlens_model & model, ggml_backend_t backend, ggml_b
         if (!prev.has_trailer || prev.kind != cfg.kind) die("--in is not a fit of the same lens kind");
         if (prev.skip_first != cfg.skip_first || prev.xpos != cfg.xpos || prev.n_tokens != cfg.n_tokens)
             die("--in was fit with different --skip-first / --xpos / --chunk-len");
+        if (prev.target_layer != cfg.target_layer) die("--in was fit with a different --max-block");
         if (prev.shard != cfg.shard || prev.n_shards != cfg.n_shards) die("--in holds a different --shard");
         if (p.extend) {
             if (start_chunk == 0) die("--extend requires an explicit --start-chunk (region to add)");
@@ -479,7 +483,7 @@ static int fit_tangent(const jlens_model & model, ggml_backend_t backend, ggml_b
             const int64_t t1 = ggml_time_us();
             for (size_t k = 0; k < A.sites.size(); ++k) {
                 const auto & dl = A.sites[k] ? ts.tf.dl_mid : ts.tf.dl_out;
-                for (int il = 0; il < n_layer; ++il) {
+                for (int il = 0; il < nbk; ++il) {
                     if (p.basis) {
                         // column pass nb + b of M_l is direction b's position sum (the seed's scale undone)
                         ggml_backend_tensor_get(ts.red[k][il], r_host.data(), 0, r_host.size() * sizeof(float));
@@ -489,7 +493,7 @@ static int fit_tangent(const jlens_model & model, ggml_backend_t backend, ggml_b
                             const float * r = r_host.data() + (size_t) b * n_embd;
                             for (int64_t i = 0; i < n_embd; ++i) col[i] += r[i] / TANGENT_SCALE;
                         }
-                        if (!basis_checked && (il == 0 || il == n_layer - 1)) {
+                        if (!basis_checked && (il == 0 || il == nbk - 1)) {
                             // one-time check of the in-graph reduction against the tangent summed on the host
                             std::vector<float> d((size_t) n_embd * n_tokens * nb);
                             ggml_backend_tensor_get(dl[il], d.data(), 0, d.size() * sizeof(float));
@@ -536,6 +540,53 @@ static int fit_tangent(const jlens_model & model, ggml_backend_t backend, ggml_b
     return 0;
 }
 
+// --window-norms (S/K): per window, one pass of nb random --xpos probes; for every block, the probes' mean
+// ||sum over valid t of D_l(t)||^2 is an unbiased estimate of ||K_w||_F^2, K_w the window's position-summed Jacobian.
+// Writes "chunk  |K_w|/n_valid for block 0 .. n-1" per line: the per-window spread and its outliers
+static int window_norms_tangent(const jlens_model & model, ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+                                const tangent_fit_params & p, const std::string & path) {
+    const int64_t n_embd = model.hparams.n_embd;
+    const int n_tokens = p.n_tokens, nb = p.nb;
+    const int64_t n_valid = n_tokens - p.skip_first - 1;
+    if (!p.xpos) die("--window-norms needs --xpos");
+    tangent_setup ts;
+    tangent_init(model, buft, n_tokens, nb, p.lrp, ts, { 0 }, /*basis=*/true, p.skip_first,
+                 p.max_block < 0 ? -1 : p.max_block + 1); // the in-graph position sums, with random seeds
+    const int nbk = (int) ts.tf.dl_out.size();
+    FILE * f = fopen(path.c_str(), "a");
+    if (!f) die("cannot open --window-norms file");
+    std::vector<float> v_host((size_t) n_embd * n_tokens * nb), r_host((size_t) n_embd * nb), probe(n_embd);
+    std::mt19937 rng;
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    for (int chunk = p.start_chunk; chunk < p.n_chunks; ++chunk) {
+        if (chunk % p.n_shards != p.shard) continue;
+        std::seed_seq sq{ (uint32_t) p.seed, (uint32_t) chunk };
+        rng.seed(sq);
+        gauss.reset();
+        ggml_backend_tensor_set(ts.tf.tokens, p.ids.data() + (size_t) chunk * p.stride, 0, n_tokens * sizeof(int32_t));
+        std::fill(v_host.begin(), v_host.end(), 0.0f);
+        for (int b = 0; b < nb; ++b) {
+            for (auto & x : probe) x = TANGENT_SCALE * gauss(rng);
+            for (int t = p.skip_first; t < n_tokens - 1; ++t)
+                memcpy(v_host.data() + ((size_t) b * n_tokens + t) * n_embd, probe.data(), n_embd * sizeof(float));
+        }
+        ggml_backend_tensor_set(ts.tf.dembd, v_host.data(), 0, v_host.size() * sizeof(float));
+        if (ggml_backend_graph_compute(backend, ts.tf.gf) != GGML_STATUS_SUCCESS) die("tangent compute failed");
+        fprintf(f, "%d", chunk);
+        for (int il = 0; il < nbk; ++il) {
+            ggml_backend_tensor_get(ts.red[0][il], r_host.data(), 0, r_host.size() * sizeof(float));
+            double ss = 0;
+            for (float x : r_host) ss += (double) x * x;
+            fprintf(f, "\t%.5g", sqrt(ss / nb) / TANGENT_SCALE / n_valid);
+        }
+        fprintf(f, "\n");
+        fflush(f);
+        if (chunk % 100 < p.n_shards) fprintf(stderr, "window-norms: chunk %d/%d\n", chunk + 1, p.n_chunks);
+    }
+    fclose(f);
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     std::string model_path, tokens_str, out_path, in_path, dump_path, compare_path, tokens_file;
     std::string backend_name = "cuda";
@@ -554,6 +605,8 @@ int main(int argc, char ** argv) {
     int target_layer = -1; // --target-layer: VJP seed location (default: final block output)
     bool slens = false, klens = false; // --slens / --klens: input-side lens by forward mode
     bool mid = false, basis = false;   // --mid: also the MLP-input site; --basis: exact probing
+    std::string window_norms;          // --window-norms: per-window Jacobian norm estimates (diagnostic), no fit
+    int max_block = -1;                // --max-block (S/K): fit blocks [0, N] only
     int dim_batch = 8;                 // --dim-batch: probe directions per forward-mode pass
     int acc_batch = 4;                 // --acc-batch: J/R probes staged on the GPU per accumulator update
     bool tangent_check = false;        // --tangent-check: transpose check against the backward graph
@@ -590,6 +643,8 @@ int main(int argc, char ** argv) {
         else if (a == "--klens")         klens = true;
         else if (a == "--mid")           mid = true;
         else if (a == "--basis")         basis = true;
+        else if (a == "--window-norms")  window_norms = argv[++i];
+        else if (a == "--max-block")     max_block = atoi(argv[++i]);
         else if (a == "--dim-batch")     dim_batch = atoi(argv[++i]);
         else if (a == "--acc-batch")     acc_batch = atoi(argv[++i]);
         else if (a == "--tangent-check") tangent_check = true;
@@ -637,7 +692,7 @@ int main(int argc, char ** argv) {
     if (n_tokens < 2) die("need at least 2 tokens");
     if (stride < 0) die("--stride must be >= 0");
     if (start_chunk < 0) die("--start-chunk must be >= 0");
-    if (start_chunk > 0 && in_path.empty())
+    if (start_chunk > 0 && in_path.empty() && window_norms.empty())
         die("--start-chunk without --in would discard the earlier chunks' contributions; refusing");
     if (start_chunk >= n_chunks)
         die("--start-chunk >= --n-chunks: nothing to do");
@@ -682,13 +737,17 @@ int main(int argc, char ** argv) {
     if ((slens || klens) && dim_batch < 1) die("--dim-batch must be >= 1");
     if (basis && !xpos) die("--basis needs --xpos (the same basis vector at every valid position)");
     if (basis && tangent_check) die("--basis is a fitting mode; drop it for --tangent-check");
+    if (!window_norms.empty() && (basis || tangent_check || !out_path.empty() || tokens_file.empty()))
+        die("--window-norms is its own mode: random --xpos probes over a --tokens-file, no --basis / --out / --tangent-check");
+    if (max_block >= 0 && !(slens || klens)) die("--max-block is for --slens / --klens");
     if ((slens || klens) && !tangent_check) {
         tangent_fit_params tp;
         tp.ids = ids; tp.n_tokens = n_tokens; tp.n_chunks = n_chunks; tp.stride = stride; tp.start_chunk = start_chunk;
         tp.save_every = save_every; tp.n_probes = n_probes; tp.nb = dim_batch; tp.seed = seed; tp.skip_first = skip_first;
         tp.n_threads = n_threads; tp.xpos = xpos; tp.lrp = slens; tp.extend = extend; tp.from_file = !tokens_file.empty();
         tp.out_path = out_path; tp.in_path = in_path; tp.shard = shard; tp.n_shards = n_shards;
-        tp.mid = mid; tp.basis = basis;
+        tp.mid = mid; tp.basis = basis; tp.max_block = max_block;
+        if (!window_norms.empty()) return window_norms_tangent(model, backend, buft, tp, window_norms);
         return fit_tangent(model, backend, buft, tp);
     }
     if (tangent_check) lrp = slens; // the S-lens is the transpose of the R-lens backward, the K-lens of the J-lens one
@@ -951,8 +1010,9 @@ int main(int argc, char ** argv) {
     // position mask, in-graph on the VJP tensors themselves, then one 24-KB download per block and site
     std::vector<std::vector<ggml_tensor *>> bred(n_sites); // [site][il] [n_embd, 1]
     ggml_cgraph * bgf = nullptr;
-    if (basis && !out_path.empty()) {
-        if (!acc_on_gpu) die("--basis is implemented for --backend cuda only");
+    const bool wn = !window_norms.empty(); // R --window-norms: the same position sums, of random-probe VJPs
+    if ((basis && !out_path.empty()) || wn) {
+        if (!acc_on_gpu) die("--basis / --window-norms are implemented for --backend cuda only");
         ggml_init_params mp = { 2 * ggml_tensor_overhead(), nullptr, true };
         ggml_context * mctx = ggml_init(mp);
         ggml_tensor * bmask = ggml_new_tensor_2d(mctx, GGML_TYPE_F32, 1, n_tokens);
@@ -1335,7 +1395,7 @@ int main(int argc, char ** argv) {
     ggml_init_params gbp = { ggml_graph_overhead_custom(n_bwd_nodes, false), nullptr, true };
     ggml_cgraph * gb_bwd = ggml_new_graph_custom(ggml_init(gbp), n_bwd_nodes, false);
     for (int i = ggml_graph_n_nodes(fwd.gf); i < ggml_graph_n_nodes(gb); ++i) ggml_graph_add_node(gb_bwd, ggml_graph_node(gb, i));
-    bool bwd_only = lrp && fitting && !getenv("JLENS_FULL_GRAPH");
+    bool bwd_only = lrp && (fitting || wn) && !getenv("JLENS_FULL_GRAPH");
     bool bwd_checked = false;
 
     if (n_shards > 1) fprintf(stderr, "jlens-fit: shard %d/%d (chunks c %% %d == %d)\n", shard, n_shards, n_shards, shard);
@@ -1345,7 +1405,8 @@ int main(int argc, char ** argv) {
             ggml_backend_tensor_set(fwd.tokens, ids.data() + (size_t) chunk * stride, 0,
                                     n_tokens * sizeof(int32_t));
         }
-        if (fitting) {
+        std::vector<double> wn_ss(target_layer + 1, 0.0); // --window-norms: per block, the sum of ||VJP position sum||^2
+        if (fitting || wn) {
             // per-chunk probe seeding (as the S/K fit): a resumed run does not reuse the first chunks' probes
             std::seed_seq sq{ (uint32_t) seed, (uint32_t) chunk };
             rng.seed(sq);
@@ -1486,7 +1547,13 @@ int main(int argc, char ** argv) {
             return 0;
         }
 
-        if (fitting && basis) {
+        if (wn) {
+            if (ggml_backend_graph_compute(backend, bgf) != GGML_STATUS_SUCCESS) die("position-sum compute failed");
+            for (int il = 0; il <= target_layer; ++il) {
+                ggml_backend_tensor_get(bred[0][il], u_host.data(), 0, n_embd * sizeof(float));
+                for (int64_t j = 0; j < n_embd; ++j) wn_ss[il] += (double) u_host[j] * u_host[j];
+            }
+        } else if (fitting && basis) {
             // row `probe` of each block's M is the VJP's sum over the valid source positions (bgf, in-graph)
             if (ggml_backend_graph_compute(backend, bgf) != GGML_STATUS_SUCCESS) die("basis reduction failed");
             for (int k = 0; k < n_sites; ++k)
@@ -1559,6 +1626,16 @@ int main(int argc, char ** argv) {
     }
         // basis: the chunk's n_embd directions together give its summed Jacobian once, so it counts its valid positions once
         if (fitting && basis) A.positions += n_valid;
+        if (wn) {
+            // E ||J_w^T v||^2 = ||J_w||_F^2 for v ~ N(0, I): the window's position-summed Jacobian, per position
+            FILE * f = fopen(window_norms.c_str(), "a");
+            if (!f) die("cannot open --window-norms file");
+            fprintf(f, "%d", chunk);
+            for (int il = 0; il <= target_layer; ++il) fprintf(f, "\t%.5g", sqrt(wn_ss[il] / n_dirs) / n_valid);
+            fprintf(f, "\n");
+            fclose(f);
+            if (chunk % 100 < n_shards) fprintf(stderr, "window-norms: chunk %d/%d\n", chunk + 1, n_chunks);
+        }
         acfg.next_chunk = (uint64_t) (chunk + 1);
         if (fitting && save_every > 0 && (chunk / n_shards + 1) % save_every == 0) {
             acc_checkpoint(out_path, A, n_embd, acfg, chunk + 1, false);
