@@ -64,16 +64,19 @@ struct jlens_model : public jlens_weights {
 // lens kind recorded in a .jlns accumulator's config trailer by jlens-fit: 0 J-lens, 1 R-lens, 2 S-lens, 3 K-lens,
 // -1 if not recorded (older files). Readers that take h_l -> h_L transports (J/R) must refuse 2 and 3, which map the
 // input embeddings to h_l. Leaves the file position at the start of the matrix data (byte 32).
-inline int jlens_file_kind(FILE * f, int64_t n_embd, int64_t n_layer) {
+// site (optional): 0 block outputs, 1 MLP inputs (jlens-fit --mid); 0 when not recorded
+inline int jlens_file_kind(FILE * f, int64_t n_embd, int64_t n_layer, int * site = nullptr) {
     int kind = -1;
+    if (site) *site = 0;
     if (fseek(f, 32 + (long) (n_layer * n_embd * n_embd * 4), SEEK_SET) == 0) {
         uint32_t tmagic = 0;
         int32_t  fields[4];
         uint64_t next_chunk;
-        int32_t  k;
+        int32_t  k, sh[2], st;
         if (fread(&tmagic, 4, 1, f) == 1 && tmagic == 0x544C4E53 && fread(fields, 4, 4, f) == 4 &&
             fread(&next_chunk, 8, 1, f) == 1 && fread(&k, 4, 1, f) == 1) {
             kind = k;
+            if (site && fread(sh, 4, 2, f) == 2 && fread(&st, 4, 1, f) == 1) *site = st;
         }
     }
     fseek(f, 32, SEEK_SET);
@@ -98,6 +101,8 @@ struct jlens_forward {
     ggml_tensor * perturb  = nullptr; // f32 [n_embd, n_tokens] additive input at block perturb_layer output
 
     std::vector<ggml_tensor *> l_out;   // per-block residual outputs [n_embd, n_tokens]
+    std::vector<ggml_tensor *> l_mid;   // per-block MLP inputs (residual after attention) [n_embd, n_tokens]; grad-mode
+                                        // and LRP builds only (the lens fits' second site, --mid)
     std::vector<ggml_tensor *> k_out;   // per-block keys after rope [n_embd_head, n_head_kv, n_tokens] (set_output to keep)
     std::vector<ggml_tensor *> v_out;   // per-block values, same shape
     ggml_tensor *              logits = nullptr; // [n_vocab, n_tokens]
@@ -185,11 +190,18 @@ struct jlens_tangent_forward {
     ggml_tensor * pos_b  = nullptr; // i32 [n_tokens * n_batch]: pos tiled n_batch times (rope on the tangents)
     ggml_tensor * mask   = nullptr; // f32 [n_tokens, n_tokens] causal 0/-INF
     ggml_tensor * dembd  = nullptr; // f32 [n_embd, n_tokens * n_batch] tangent seed at the input embeddings
-    std::vector<ggml_tensor *> dl_out; // per block: tangent of its output [n_embd, n_tokens * n_batch] (marked outputs)
+    std::vector<ggml_tensor *> dl_out; // per block: tangent of its output [n_embd, n_tokens * n_batch]
+    std::vector<ggml_tensor *> dl_mid; // per block: tangent of its MLP input (residual after attention), same shape
+    std::vector<ggml_tensor *> red_out, red_mid; // with sel: per block, out_prod(tangent, sel) (marked outputs)
 };
 
+// dl_out is marked as graph outputs (kept after compute), dl_mid never. sel (optional, [k, n_tokens * n_batch]):
+// instead, reduce each block's tangent to out_prod(dl_out, sel) [n_embd, k] (and, with reduce_mid, dl_mid's) right
+// after the block, so no block's tangent outlives the next block (the basis-probing fit's per-direction position
+// sums); dl_out is then not an output
 bool jlens_build_forward_tangent(const jlens_weights & m, int n_tokens, int n_batch, bool lrp,
-                                 ggml_tensor * one, ggml_tensor * eps, jlens_tangent_forward & out);
+                                 ggml_tensor * one, ggml_tensor * eps, jlens_tangent_forward & out,
+                                 ggml_tensor * sel = nullptr, bool reduce_mid = false);
 
 // steering-vector optimization graph: forward with a learnable vector v [n_embd] added to every
 // position after block steer_layer, full head, and a soft-label cross-entropy loss against

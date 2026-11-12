@@ -290,11 +290,18 @@ bool server_jlens_init(const llama_model * model, const std::string & jlens_path
     // J = M / n_positions: each probe contributes n_valid rank-1 samples (valid
     // source positions), so the positions counter already spans all probes
     {
-        const int kind = jlens_file_kind(f, n_embd, n_layer);
+        int site = 0;
+        const int kind = jlens_file_kind(f, n_embd, n_layer, &site);
         if (kind == 2 || kind == 3) {
             fclose(f);
             g_jlens.J.clear();
             err = "jlens: " + jlens_path + " is an S/K-lens file (input embeddings -> h_l), not a J/R-lens transport";
+            return false;
+        }
+        if (site != 0) {
+            fclose(f);
+            g_jlens.J.clear();
+            err = "jlens: " + jlens_path + " is fitted at the MLP inputs (--mid), not at the block outputs the readouts use";
             return false;
         }
     }

@@ -38,7 +38,8 @@ static ggml_tensor * glm_block(ggml_context * ctx, const jlens_weights & m, int 
                                jlens_lrp_leaves * lrp = nullptr,
                                std::vector<ggml_tensor *> * dt_src = nullptr,
                                ggml_tensor * dt_one = nullptr, ggml_tensor * dt_eps = nullptr,
-                               jlens_chunk_kv * ckv = nullptr, ggml_tensor ** kv_out = nullptr) {
+                               jlens_chunk_kv * ckv = nullptr, ggml_tensor ** kv_out = nullptr,
+                               ggml_tensor ** mid_out = nullptr) {
     const auto & hp = m.hparams;
     const int64_t n_embd      = hp.n_embd;
     const int64_t n_head      = hp.n_head;
@@ -212,16 +213,25 @@ static ggml_tensor * glm_block(ggml_context * ctx, const jlens_weights & m, int 
     // post-attention norm, residual
     cur = norm_site(cur, m.blk("blk.%d.post_attention_norm.weight", il));
     ggml_tensor * ffn_inp = ggml_add(ctx, cur, inpSA);
+    if (mid_out) *mid_out = ffn_inp;
 
     // pre-MLP norm
     cur = norm_site(ffn_inp, m.blk("blk.%d.ffn_norm.weight", il));
 
     // combined gate|up projection [2*n_ff, n]; split for swiglu_split (backward needs split form)
-    ggml_tensor * up_out = ggml_mul_mat(ctx, m.blk("blk.%d.ffn_up.weight", il), cur);
-    ggml_tensor * gate   = ggml_cont(ctx, ggml_view_2d(ctx, up_out, n_ff, n_tokens,
-                                    up_out->nb[1], 0));
-    ggml_tensor * up     = ggml_cont(ctx, ggml_view_2d(ctx, up_out, n_ff, n_tokens,
-                                    up_out->nb[1], n_ff * up_out->nb[0]));
+    ggml_tensor * gate, * up;
+    if (lrp) {
+        // LRP: two matmuls on views of the fused weight. The backward of a view of an activation starts from
+        // 0 * (the forward tensor) in ggml, which ties the backward to the forward's values; with these, nothing in
+        // the LRP backward reads a forward value, so a fit can compute the backward alone
+        ggml_tensor * wu = m.blk("blk.%d.ffn_up.weight", il);
+        gate = ggml_mul_mat(ctx, ggml_view_2d(ctx, wu, wu->ne[0], n_ff, wu->nb[1], 0), cur);
+        up   = ggml_mul_mat(ctx, ggml_view_2d(ctx, wu, wu->ne[0], n_ff, wu->nb[1], n_ff * wu->nb[1]), cur);
+    } else {
+        ggml_tensor * up_out = ggml_mul_mat(ctx, m.blk("blk.%d.ffn_up.weight", il), cur);
+        gate = ggml_cont(ctx, ggml_view_2d(ctx, up_out, n_ff, n_tokens, up_out->nb[1], 0));
+        up   = ggml_cont(ctx, ggml_view_2d(ctx, up_out, n_ff, n_tokens, up_out->nb[1], n_ff * up_out->nb[0]));
+    }
     if (dt_src) {
         char name[64];
         snprintf(name, sizeof(name), "jlens_dt_%d_sigup", il);
@@ -343,13 +353,14 @@ bool jlens_build_forward(const jlens_weights & m, int n_tokens, bool with_grad_f
     }
 
     out.l_out.resize(hp.n_layer, nullptr);
+    out.l_mid.resize(hp.n_layer, nullptr);
     out.k_out.resize(hp.n_layer, nullptr);
     out.v_out.resize(hp.n_layer, nullptr);
 
     for (int il = 0; il < hp.n_layer; ++il) {
         ggml_tensor * kv[2] = {};
         ggml_tensor * cur = glm_block(ctx, m, il, n_tokens, inpL, out.pos, out.mask, use_flash_attn,
-                                      nullptr, nullptr, nullptr, nullptr, nullptr, kv);
+                                      nullptr, nullptr, nullptr, nullptr, nullptr, kv, &out.l_mid[il]);
         out.k_out[il] = kv[0];
         out.v_out[il] = kv[1];
 
@@ -569,6 +580,7 @@ bool jlens_build_forward_lrp(const jlens_weights & m, int n_tokens, jlens_lrp_fo
 
     out.leaves.resize(hp.n_layer);
     out.l_out.resize(hp.n_layer, nullptr);
+    out.l_mid.resize(hp.n_layer, nullptr);
 
     for (int il = 0; il < hp.n_layer; ++il) {
         jlens_lrp_leaves & lv = out.leaves[il];
@@ -595,7 +607,8 @@ bool jlens_build_forward_lrp(const jlens_weights & m, int n_tokens, jlens_lrp_fo
         snprintf(name, sizeof(name), "jlens_lrp_%d_P",  il); ggml_set_name(lv.P,  name); ggml_set_input(lv.P);
 
         ggml_tensor * cur = glm_block(ctx, m, il, n_tokens, inpL, out.pos, out.mask,
-                                      /*use_flash_attn=*/false, &lv, nullptr);
+                                      /*use_flash_attn=*/false, &lv, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                      &out.l_mid[il]);
 
         snprintf(name, sizeof(name), "jlens_l_out_%d", il);
         ggml_set_name(cur, name);
@@ -766,7 +779,7 @@ bool jlens_build_chunk_forward(const jlens_weights & m, int64_t a, int n_tokens,
 static void glm_block_tangent(ggml_context * ctx, const jlens_weights & m, int il, int n, int nb, bool lrp,
                               ggml_tensor * x, ggml_tensor * dx, ggml_tensor * pos, ggml_tensor * pos_b,
                               ggml_tensor * mask, ggml_tensor * one, ggml_tensor * eps,
-                              ggml_tensor ** y_out, ggml_tensor ** dy_out) {
+                              ggml_tensor ** y_out, ggml_tensor ** dy_out, ggml_tensor ** dmid_out) {
     const auto & hp = m.hparams;
     const int64_t n_embd    = hp.n_embd;
     const int64_t n_head    = hp.n_head;
@@ -854,6 +867,7 @@ static void glm_block_tangent(ggml_context * ctx, const jlens_weights & m, int i
     norm(cur, dcur, m.blk("blk.%d.post_attention_norm.weight", il), &a, &da);
     ggml_tensor * ffn_inp = ggml_add(ctx, a, x);
     ggml_tensor * dffn    = ggml_add(ctx, da, dx);
+    *dmid_out = dffn;
 
     // MLP: gate|up, swiglu, down
     norm(ffn_inp, dffn, m.blk("blk.%d.ffn_norm.weight", il), &cur, &dcur);
@@ -889,11 +903,12 @@ static void glm_block_tangent(ggml_context * ctx, const jlens_weights & m, int i
 }
 
 bool jlens_build_forward_tangent(const jlens_weights & m, int n_tokens, int n_batch, bool lrp,
-                                 ggml_tensor * one, ggml_tensor * eps, jlens_tangent_forward & out) {
+                                 ggml_tensor * one, ggml_tensor * eps, jlens_tangent_forward & out,
+                                 ggml_tensor * sel, bool reduce_mid) {
     const auto & hp = m.hparams;
     if (n_batch < 1) return false;
-    const int    gsize     = hp.n_layer * 320; // ~180 nodes per block with the LN-rule, ~210 with true norm derivatives
-    const int    n_tensors = hp.n_layer * 320;
+    const int    gsize     = hp.n_layer * 336; // ~180 nodes per block with the LN-rule, ~210 with true norm derivatives,
+    const int    n_tensors = hp.n_layer * 336; // and room for a caller's per-block reductions
     const size_t ctx_size  = (size_t) n_tensors * ggml_tensor_overhead() + ggml_graph_overhead_custom(gsize, false);
     struct ggml_init_params iparams = { ctx_size, nullptr, /*no_alloc=*/true };
     out.gctx = ggml_init(iparams);
@@ -919,15 +934,32 @@ bool jlens_build_forward_tangent(const jlens_weights & m, int n_tokens, int n_ba
     ggml_tensor * x  = ggml_get_rows(ctx, m.get("token_embd.weight"), out.tokens); // [n_embd, n_tokens]
     ggml_tensor * dx = out.dembd;
     out.dl_out.resize(hp.n_layer, nullptr);
+    out.dl_mid.resize(hp.n_layer, nullptr);
     for (int il = 0; il < hp.n_layer; ++il) {
-        ggml_tensor * y, * dy;
-        glm_block_tangent(ctx, m, il, n_tokens, n_batch, lrp, x, dx, out.pos, out.pos_b, out.mask, one, eps, &y, &dy);
+        ggml_tensor * y, * dy, * dmid;
+        glm_block_tangent(ctx, m, il, n_tokens, n_batch, lrp, x, dx, out.pos, out.pos_b, out.mask, one, eps, &y, &dy,
+                          &dmid);
         char name[64];
         snprintf(name, sizeof(name), "jlens_dl_out_%d", il);
         ggml_set_name(dy, name);
-        ggml_set_output(dy);
+        if (!sel) ggml_set_output(dy);
         ggml_build_forward_expand(out.gf, dy);
+        snprintf(name, sizeof(name), "jlens_dl_mid_%d", il);
+        ggml_set_name(dmid, name);
         out.dl_out[il] = dy;
+        out.dl_mid[il] = dmid;
+        if (sel) {
+            ggml_tensor * r = ggml_out_prod(ctx, dy, sel);
+            ggml_set_output(r);
+            ggml_build_forward_expand(out.gf, r);
+            out.red_out.push_back(r);
+            if (reduce_mid) {
+                r = ggml_out_prod(ctx, dmid, sel);
+                ggml_set_output(r);
+                ggml_build_forward_expand(out.gf, r);
+                out.red_mid.push_back(r);
+            }
+        }
         x  = y;
         dx = dy;
     }
