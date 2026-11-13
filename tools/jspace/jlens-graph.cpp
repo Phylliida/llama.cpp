@@ -910,7 +910,7 @@ static void glm_block_tangent(ggml_context * ctx, const jlens_weights & m, int i
 // coefficient is a leaf.
 static void glm_block_adjoint(ggml_context * ctx, const jlens_weights & m, int il, int n, int a, int nl, int nb,
                               const jlens_lrp_leaves & lv, ggml_tensor * gy, ggml_tensor * pos_b, bool mlp_only,
-                              bool f16, ggml_tensor ** gx_out, ggml_tensor ** gmid_out) {
+                              bool f16, const jlens_wT * wT, ggml_tensor ** gx_out, ggml_tensor ** gmid_out) {
     const auto & hp = m.hparams;
     const int64_t n_embd = hp.n_embd, H = hp.n_head, Hkv = hp.n_head_kv, D = hp.n_embd_head, n_ff = hp.n_ff;
     const int64_t G = H / Hkv; // q heads per kv head; q head h = h' G + g uses kv head h' (the mul_mat broadcast)
@@ -924,7 +924,13 @@ static void glm_block_adjoint(ggml_context * ctx, const jlens_weights & m, int i
     // accumulation (2x the TF32 rate on consumer Ampere, same mantissa) and nothing overflows; all-zero columns stay
     // zero through the floor
     auto colrms = [&](ggml_tensor * g) { return ggml_sqrt(ctx, ggml_scale_bias(ctx, ggml_mean(ctx, ggml_sqr(ctx, g)), 1.0f, 1e-30f)); };
+    // with wT, the transposed copy as a plain mul_mat (MMQ quantizes the activations per 32-block itself)
     auto wt = [&](ggml_tensor * w, ggml_tensor * g) {
+        if (wT) {
+            ggml_tensor * t = w == m.blk("blk.%d.attn_q.weight", il) ? wT->q : w == m.blk("blk.%d.attn_k.weight", il) ? wT->k :
+                              w == m.blk("blk.%d.attn_v.weight", il) ? wT->v : wT->o;
+            return ggml_mul_mat(ctx, t, g);
+        }
         if (!f16) return ggml_out_prod(ctx, w, ggml_transpose(ctx, g));
         ggml_tensor * r = colrms(g); // [1, cols]
         ggml_tensor * h16 = ggml_cast(ctx, ggml_div(ctx, g, r), GGML_TYPE_F16);
@@ -942,7 +948,11 @@ static void glm_block_adjoint(ggml_context * ctx, const jlens_weights & m, int i
     ggml_tensor * wgate = ggml_view_2d(ctx, wu, wu->ne[0], n_ff, wu->nb[1], 0);
     ggml_tensor * wup   = ggml_view_2d(ctx, wu, wu->ne[0], n_ff, wu->nb[1], n_ff * wu->nb[1]);
     ggml_tensor * sig_up = live(lv.sig_up), * silu = live(lv.silu_gate);
-    if (f16) {
+    if (wT) {
+        ggml_tensor * h = ggml_mul_mat(ctx, wT->down, c);                               // [n_ff, cols]
+        c = ggml_add(ctx, ggml_mul_mat(ctx, wT->gate, ggml_mul(ctx, h, sig_up)), ggml_mul_mat(ctx, wT->up, ggml_mul(ctx, h, silu)));
+        c = ggml_scale(ctx, c, 0.5f);
+    } else if (f16) {
         // the [n_ff, cols] tensors dominate the elementwise traffic, so they get no scaling passes of their own:
         // W_down^T (c / r) is O(1) per column, its products with the sig_up / silu leaves go to F16 as they are, and
         // c's column scale r (with the rule's 0.5) goes back on at the end
@@ -1010,7 +1020,7 @@ static void glm_block_adjoint(ggml_context * ctx, const jlens_weights & m, int i
 }
 
 bool jlens_build_adjoint(const jlens_weights & m, int n_tokens, int n_batch, int target, jlens_adjoint & out,
-                         ggml_tensor * sel, bool mid, bool f16, int skip_first) {
+                         ggml_tensor * sel, bool mid, bool f16, int skip_first, const std::vector<jlens_wT> * wT) {
     const auto & hp = m.hparams;
     if (n_batch < 1 || target < 0 || target >= hp.n_layer || skip_first < 0 || skip_first > n_tokens - 2) return false;
     const int a = skip_first, nl = n_tokens - 1 - skip_first; // the live positions
@@ -1076,7 +1086,7 @@ bool jlens_build_adjoint(const jlens_weights & m, int n_tokens, int n_batch, int
         if (il == 0 && !mid) break; // block 0's output is the last site; its input is no lens site
         ggml_tensor * gx = nullptr, * gmid = nullptr;
         glm_block_adjoint(ctx, m, il, n_tokens, a, nl, n_batch, out.leaves[il], g, out.pos_b, /*mlp_only=*/il == 0, f16,
-                          &gx, &gmid);
+                          wT ? &(*wT)[il] : nullptr, &gx, &gmid);
         char name[64];
         snprintf(name, sizeof(name), "jlens_adj_mid_%d", il);
         ggml_set_name(gmid, name);

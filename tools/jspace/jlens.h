@@ -225,8 +225,16 @@ struct jlens_adjoint {
 // then not outputs, except the first and last u_out); without sel every u_* is an output. mid: also the MLP inputs.
 // u_out[target] is the seed itself (J_target = I). f16: weight products as F16 tensor-core GEMMs with F32 accumulation
 // on per-column-scaled cotangents (else F32 / TF32 GEMMs, as ggml autodiff's backward).
+// transposed copies of one block's weights ([out, in] in ggml order, any type), for adjoint products as plain mul_mats
+// (with a quantized type, ggml-cuda's int8 MMQ kernels); gate / up are the two halves of ffn_up
+struct jlens_wT {
+    ggml_tensor * q = nullptr, * k = nullptr, * v = nullptr, * o = nullptr;
+    ggml_tensor * gate = nullptr, * up = nullptr, * down = nullptr;
+};
+// wT (optional, [n_layer], entries [1, target] filled, and 0 with mid): weight products as mul_mat(W^T, g) instead
 bool jlens_build_adjoint(const jlens_weights & m, int n_tokens, int n_batch, int target, jlens_adjoint & out,
-                         ggml_tensor * sel = nullptr, bool mid = false, bool f16 = true, int skip_first = 0);
+                         ggml_tensor * sel = nullptr, bool mid = false, bool f16 = true, int skip_first = 0,
+                         const std::vector<jlens_wT> * wT = nullptr);
 
 // steering-vector optimization graph: forward with a learnable vector v [n_embd] added to every
 // position after block steer_layer, full head, and a soft-label cross-entropy loss against

@@ -83,6 +83,7 @@
 #include <cstring>
 #include <random>
 #include <string>
+#include <mutex>
 #include <thread>
 #include <vector>
 
@@ -680,12 +681,70 @@ static void transpose_all(acc_sites & A, int64_t n, int n_threads) {
     });
 }
 
+// --r-int8: transposed Q8_0 copies of blocks [b0, b1]'s weights ([out, in] in ggml order), so the adjoint's weight
+// products are plain mul_mats on ggml-cuda's int8 MMQ kernels. Each weight is dequantized on the host, transposed and
+// requantized (Q8_0 along the contraction dimension: ~0.2% weight error on top of the model's own quantization)
+static std::vector<jlens_wT> make_wT(const jlens_model & model, ggml_backend_buffer_type_t buft, int b0, int b1,
+                                     int n_threads) {
+    const int64_t n_ff = model.hparams.n_ff;
+    std::vector<jlens_wT> wT(model.hparams.n_layer);
+    ggml_init_params ip = { (size_t) (7 * (b1 - b0 + 1) + 1) * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * ctx = ggml_init(ip);
+    struct job { ggml_tensor * src; int64_t row0, rows; ggml_tensor * dst; };
+    std::vector<job> jobs;
+    for (int il = b0; il <= b1; ++il) {
+        auto add = [&](const char * name, int64_t row0, int64_t rows, ggml_tensor ** dst) {
+            ggml_tensor * w = model.blk(name, il);
+            if (rows < 0) rows = w->ne[1];
+            *dst = ggml_new_tensor_2d(ctx, GGML_TYPE_Q8_0, rows, w->ne[0]);
+            jobs.push_back({ w, row0, rows, *dst });
+        };
+        add("blk.%d.attn_q.weight",      0,    -1,   &wT[il].q);
+        add("blk.%d.attn_k.weight",      0,    -1,   &wT[il].k);
+        add("blk.%d.attn_v.weight",      0,    -1,   &wT[il].v);
+        add("blk.%d.attn_output.weight", 0,    -1,   &wT[il].o);
+        add("blk.%d.ffn_up.weight",      0,    n_ff, &wT[il].gate);
+        add("blk.%d.ffn_up.weight",      n_ff, n_ff, &wT[il].up);
+        add("blk.%d.ffn_down.weight",    0,    -1,   &wT[il].down);
+    }
+    if (!ggml_backend_alloc_ctx_tensors_from_buft(ctx, buft)) die("transposed weight alloc failed (--r-int8 needs VRAM for them)");
+    std::mutex io;
+    const int64_t t0 = ggml_time_us();
+    par_for((int) jobs.size(), std::min(n_threads, 8), [&](int j) {
+        const job & J = jobs[j];
+        const int64_t in = J.src->ne[0], rows = J.rows;
+        const size_t rs = ggml_row_size(J.src->type, in);
+        std::vector<uint8_t> raw(rows * rs);
+        { std::lock_guard<std::mutex> lk(io); ggml_backend_tensor_get(J.src, raw.data(), J.row0 * rs, raw.size()); }
+        std::vector<float> w((size_t) rows * in), t((size_t) rows * in);
+        const auto * tt = ggml_get_type_traits(J.src->type);
+        for (int64_t r = 0; r < rows; ++r) {
+            if (J.src->type == GGML_TYPE_F32) memcpy(w.data() + r * in, raw.data() + r * rs, in * sizeof(float));
+            else tt->to_float(raw.data() + r * rs, w.data() + r * in, in);
+        }
+        const int64_t T = 64; // transpose: t[o + i rows] = w[i + o in]
+        for (int64_t o0 = 0; o0 < rows; o0 += T)
+            for (int64_t i0 = 0; i0 < in; i0 += T)
+                for (int64_t o = o0; o < std::min(o0 + T, rows); ++o)
+                    for (int64_t i = i0; i < std::min(i0 + T, in); ++i) t[o + i * rows] = w[i + o * in];
+        std::vector<uint8_t> q(ggml_nbytes(J.dst));
+        ggml_quantize_chunk(GGML_TYPE_Q8_0, t.data(), q.data(), 0, in, rows, nullptr);
+        std::lock_guard<std::mutex> lk(io);
+        ggml_backend_tensor_set(J.dst, q.data(), 0, q.size());
+    });
+    double bytes = 0;
+    for (const auto & J : jobs) bytes += (double) ggml_nbytes(J.dst);
+    fprintf(stderr, "jlens-fit: transposed Q8_0 weights for blocks %d-%d (%.2f GiB) in %.1f s\n", b0, b1,
+            bytes / (1024.0 * 1024.0 * 1024.0), (ggml_time_us() - t0) / 1e6);
+    return wT;
+}
+
 // --r-batch: the R-lens by the batched adjoint (jlens_build_adjoint). Per chunk one dt forward, then passes of nb
 // cotangent directions, each block's VJP reduced in-graph to its sum over the valid source positions. --basis: all
 // n_embd basis directions (row pass nb + b of M_l is direction b's sum, as the autodiff basis path writes it); with
 // wn_path instead: per-window norms of nb random --xpos probes (one pass per window), no fit
 static int fit_adjoint(const jlens_model & model, ggml_backend_t backend, ggml_backend_buffer_type_t buft,
-                       const tangent_fit_params & p, int target, const std::string & wn_path) {
+                       const tangent_fit_params & p, int target, const std::string & wn_path, bool int8) {
     const int64_t n_embd = model.hparams.n_embd, n_layer = model.hparams.n_layer;
     const int n_tokens = p.n_tokens, nb = p.nb;
     const int64_t n_valid = n_tokens - p.skip_first - 1;
@@ -706,7 +765,9 @@ static int fit_adjoint(const jlens_model & model, ggml_backend_t backend, ggml_b
     ggml_tensor * sel = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, nb, (int64_t) nl * nb);
     jlens_adjoint adj;
     const bool f16 = !getenv("JLENS_ADJ_F32"); // JLENS_ADJ_F32=1: F32 (TF32) weight products, as the autodiff backward
-    if (!jlens_build_adjoint(model, n_tokens, nb, target, adj, sel, A.sites.size() > 1, f16, p.skip_first))
+    std::vector<jlens_wT> wT;
+    if (int8) wT = make_wT(model, buft, A.sites.size() > 1 ? 0 : 1, target, p.n_threads);
+    if (!jlens_build_adjoint(model, n_tokens, nb, target, adj, sel, A.sites.size() > 1, f16, p.skip_first, int8 ? &wT : nullptr))
         die("adjoint graph build failed");
     ggml_tensor * t_pos_b = ggml_dup_tensor(cctx, adj.pos_b);
     ggml_tensor * t_seed  = ggml_dup_tensor(cctx, adj.seed);
@@ -891,6 +952,7 @@ int main(int argc, char ** argv) {
     int shard = 0, n_shards = 1;       // --shard i/n
     int r_batch = 0;                   // --r-batch: R-lens directions per pass of the batched adjoint (0: autodiff path)
     bool adjoint_check = false;        // --adjoint-check: batched adjoint vs the autodiff backward, then exit
+    bool r_int8 = false;               // --r-int8: adjoint weight products on transposed Q8_0 copies (int8 MMQ)
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -930,6 +992,7 @@ int main(int argc, char ** argv) {
         else if (a == "--tangent-check") tangent_check = true;
         else if (a == "--r-batch")       r_batch = atoi(argv[++i]);
         else if (a == "--adjoint-check") adjoint_check = true;
+        else if (a == "--r-int8")        r_int8 = true;
         else if (a == "--shard") { if (sscanf(argv[++i], "%d/%d", &shard, &n_shards) != 2 || n_shards < 1 || shard < 0 || shard >= n_shards) die("--shard wants i/n with 0 <= i < n"); }
         else { fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 1; }
     }
@@ -1043,7 +1106,7 @@ int main(int argc, char ** argv) {
         tp.n_threads = n_threads; tp.xpos = xpos; tp.lrp = true; tp.extend = extend; tp.from_file = !tokens_file.empty();
         tp.out_path = out_path; tp.in_path = in_path; tp.shard = shard; tp.n_shards = n_shards;
         tp.mid = mid; tp.basis = basis;
-        return fit_adjoint(model, backend, buft, tp, target_layer, window_norms);
+        return fit_adjoint(model, backend, buft, tp, target_layer, window_norms, r_int8);
     }
 
     // VJP seed location: final block output by default, or --target-layer
@@ -1241,9 +1304,12 @@ int main(int argc, char ** argv) {
         ggml_context * cctx = ggml_init(cip);
         jlens_adjoint adj;
         const bool f16 = !getenv("JLENS_ADJ_F32");
-        if (!jlens_build_adjoint(model, n_tokens, nbc, target_layer, adj, nullptr, mid, f16, skip_first)) die("adjoint graph build failed");
+        std::vector<jlens_wT> wT;
+        if (r_int8) wT = make_wT(model, buft, mid ? 0 : 1, target_layer, n_threads);
+        if (!jlens_build_adjoint(model, n_tokens, nbc, target_layer, adj, nullptr, mid, f16, skip_first, r_int8 ? &wT : nullptr))
+            die("adjoint graph build failed");
         const int nl = adj.n_live;
-        printf("adjoint weight products: %s\n", f16 ? "F16 inputs, F32 accumulation" : "F32 (TF32)");
+        printf("adjoint weight products: %s\n", r_int8 ? "transposed Q8_0 (int8 MMQ)" : f16 ? "F16 inputs, F32 accumulation" : "F32 (TF32)");
         ggml_tensor * t_pos_b = ggml_dup_tensor(cctx, adj.pos_b);
         ggml_tensor * t_seed  = ggml_dup_tensor(cctx, adj.seed);
         if (!ggml_backend_alloc_ctx_tensors_from_buft(cctx, buft)) die("adjoint input alloc failed");
