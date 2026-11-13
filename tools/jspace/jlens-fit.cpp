@@ -587,6 +587,284 @@ static int window_norms_tangent(const jlens_model & model, ggml_backend_t backen
     return 0;
 }
 
+// gb's nodes after the forward's: the backward alone (all an LRP fit computes per probe, see bwd_only in main)
+static ggml_cgraph * backward_only(ggml_cgraph * gb, ggml_cgraph * gf) {
+    const int n = ggml_graph_n_nodes(gb) - ggml_graph_n_nodes(gf);
+    ggml_init_params ip = { ggml_graph_overhead_custom(n, false), nullptr, true };
+    ggml_cgraph * g = ggml_new_graph_custom(ggml_init(ip), n, false);
+    for (int i = ggml_graph_n_nodes(gf); i < ggml_graph_n_nodes(gb); ++i) ggml_graph_add_node(g, ggml_graph_node(gb, i));
+    return g;
+}
+
+// the R-lens dt graph (the true forward, emitting every leaf the LRP backward reads) on its own inputs, and the wiring of
+// a set of LRP leaf tensors onto its outputs (the leaves then alias the dt outputs; a dt compute refreshes them)
+struct dt_setup {
+    jlens_forward  dt;
+    ggml_tensor *  one = nullptr, * eps = nullptr;
+    ggml_gallocr_t galloc = nullptr;
+};
+
+static void dt_init(const jlens_model & model, ggml_backend_buffer_type_t buft, int n_tokens, dt_setup & s) {
+    ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * cctx = ggml_init(ip);
+    s.one = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, 1, n_tokens); // [1, n]: ggml_div keeps the numerator's shape
+    s.eps = ggml_new_tensor_1d(cctx, GGML_TYPE_F32, 1);
+    if (!jlens_build_forward_dt(model, n_tokens, s.dt, s.one, s.eps)) die("dt graph build failed");
+    ggml_tensor * t_tokens = ggml_dup_tensor(cctx, s.dt.tokens);
+    ggml_tensor * t_pos    = ggml_dup_tensor(cctx, s.dt.pos);
+    ggml_tensor * t_mask   = ggml_dup_tensor(cctx, s.dt.mask);
+    if (!ggml_backend_alloc_ctx_tensors_from_buft(cctx, buft)) die("dt input alloc failed");
+    auto wire = [](ggml_tensor * dst, const ggml_tensor * src) { dst->data = src->data; dst->buffer = src->buffer; };
+    wire(s.dt.tokens, t_tokens);
+    wire(s.dt.pos,    t_pos);
+    wire(s.dt.mask,   t_mask);
+    s.galloc = ggml_gallocr_new(buft);
+    if (!ggml_gallocr_alloc_graph(s.galloc, s.dt.gf)) die("dt galloc failed");
+    fprintf(stderr, "jlens-fit: dt compute buffer %.2f GiB\n", ggml_gallocr_get_buffer_size(s.galloc, 0) / (1024.0 * 1024.0 * 1024.0));
+    std::vector<float> ones(n_tokens, 1.0f);
+    const float e = model.hparams.norm_eps;
+    ggml_backend_tensor_set(s.one, ones.data(), 0, ones.size() * sizeof(float));
+    ggml_backend_tensor_set(s.eps, &e, 0, sizeof(float));
+    std::vector<int32_t> posv(n_tokens);
+    for (int i = 0; i < n_tokens; ++i) posv[i] = i;
+    std::vector<float> mask((size_t) n_tokens * n_tokens);
+    for (int j = 0; j < n_tokens; ++j)
+        for (int i = 0; i < n_tokens; ++i) mask[i + (size_t) j * n_tokens] = (i <= j) ? 0.0f : -FLT_MAX;
+    ggml_backend_tensor_set(s.dt.pos,  posv.data(), 0, posv.size() * sizeof(int32_t));
+    ggml_backend_tensor_set(s.dt.mask, mask.data(), 0, mask.size() * sizeof(float));
+}
+
+static void dt_wire(const dt_setup & s, std::vector<jlens_lrp_leaves> & leaves) {
+    auto get = [&](const char * name, const ggml_tensor * like) {
+        ggml_tensor * t = ggml_graph_get_tensor(s.dt.gf, name);
+        if (!t || !ggml_are_same_shape(t, like)) die("dt leaf output missing or misshapen");
+        return t;
+    };
+    for (size_t il = 0; il < leaves.size(); ++il) {
+        jlens_lrp_leaves & lv = leaves[il];
+        char name[64];
+        ggml_tensor * dst[10] = { lv.rms_inv[0], lv.rms_inv[1], lv.rms_inv[2], lv.rms_inv[3], lv.sig_up, lv.silu_gate,
+                                  lv.qp, lv.kp, lv.vt, lv.P };
+        const char * suf[10] = { "rmsinv_0", "rmsinv_1", "rmsinv_2", "rmsinv_3", "sigup", "silu", "qp", "kp", "vt", "P" };
+        for (int k = 0; k < 10; ++k) {
+            snprintf(name, sizeof(name), "jlens_dt_%d_%s", (int) il, suf[k]);
+            const ggml_tensor * src = get(name, dst[k]);
+            dst[k]->data = src->data;
+            dst[k]->buffer = src->buffer;
+        }
+    }
+}
+
+// run f(0 .. n-1) on up to n_threads threads
+template <typename F> static void par_for(int n, int n_threads, F f) {
+    const int nt = std::max(1, std::min(n_threads, n));
+    std::vector<std::thread> pool;
+    for (int t = 0; t < nt; ++t)
+        pool.emplace_back([&, t]() { for (int i = t; i < n; i += nt) f(i); });
+    for (auto & th : pool) th.join();
+}
+
+// transpose every accumulator matrix in place (blocked swaps)
+static void transpose_all(acc_sites & A, int64_t n, int n_threads) {
+    std::vector<float *> mats;
+    for (auto & site : A.M)
+        for (auto & m : site) if (!m.empty()) mats.push_back(m.data());
+    const int64_t T = 64;
+    par_for((int) mats.size(), n_threads, [&](int k) {
+        float * a = mats[k];
+        for (int64_t i0 = 0; i0 < n; i0 += T)
+            for (int64_t j0 = i0; j0 < n; j0 += T)
+                for (int64_t i = i0; i < std::min(i0 + T, n); ++i)
+                    for (int64_t j = (j0 == i0 ? i + 1 : j0); j < std::min(j0 + T, n); ++j)
+                        std::swap(a[i + j * n], a[j + i * n]);
+    });
+}
+
+// --r-batch: the R-lens by the batched adjoint (jlens_build_adjoint). Per chunk one dt forward, then passes of nb
+// cotangent directions, each block's VJP reduced in-graph to its sum over the valid source positions. --basis: all
+// n_embd basis directions (row pass nb + b of M_l is direction b's sum, as the autodiff basis path writes it); with
+// wn_path instead: per-window norms of nb random --xpos probes (one pass per window), no fit
+static int fit_adjoint(const jlens_model & model, ggml_backend_t backend, ggml_backend_buffer_type_t buft,
+                       const tangent_fit_params & p, int target, const std::string & wn_path) {
+    const int64_t n_embd = model.hparams.n_embd, n_layer = model.hparams.n_layer;
+    const int n_tokens = p.n_tokens, nb = p.nb;
+    const int64_t n_valid = n_tokens - p.skip_first - 1;
+    const bool wn = !wn_path.empty();
+    const int n_dirs = wn ? nb : (getenv("JLENS_BASIS_DIRS") ? atoi(getenv("JLENS_BASIS_DIRS")) : (int) n_embd);
+    if (!p.xpos) die("--r-batch needs --xpos");
+    if (!p.basis && !wn) die("--r-batch fits exact (--basis) lenses; random R fits use the autodiff path (drop --r-batch)");
+    if (n_dirs % nb != 0) die("--r-batch must divide the directions per window (n_embd with --basis)");
+    if (p.out_path.empty() && !wn) fprintf(stderr, "jlens-fit: WARNING: no --out, the fit is not saved\n");
+
+    dt_setup ds;
+    dt_init(model, buft, n_tokens, ds);
+    acc_sites A;
+    A.init(p.mid && !wn, n_embd, n_layer);
+    ggml_init_params ip = { 8 * ggml_tensor_overhead(), nullptr, true };
+    ggml_context * cctx = ggml_init(ip);
+    const int nl = n_tokens - 1 - p.skip_first; // the live (seeded) positions, the only ones the adjoint carries
+    ggml_tensor * sel = ggml_new_tensor_2d(cctx, GGML_TYPE_F32, nb, (int64_t) nl * nb);
+    jlens_adjoint adj;
+    const bool f16 = !getenv("JLENS_ADJ_F32"); // JLENS_ADJ_F32=1: F32 (TF32) weight products, as the autodiff backward
+    if (!jlens_build_adjoint(model, n_tokens, nb, target, adj, sel, A.sites.size() > 1, f16, p.skip_first))
+        die("adjoint graph build failed");
+    ggml_tensor * t_pos_b = ggml_dup_tensor(cctx, adj.pos_b);
+    ggml_tensor * t_seed  = ggml_dup_tensor(cctx, adj.seed);
+    if (!ggml_backend_alloc_ctx_tensors_from_buft(cctx, buft)) die("adjoint input alloc failed");
+    adj.pos_b->data = t_pos_b->data; adj.pos_b->buffer = t_pos_b->buffer;
+    adj.seed->data  = t_seed->data;  adj.seed->buffer  = t_seed->buffer;
+    dt_wire(ds, adj.leaves);
+    ggml_gallocr_t gal = ggml_gallocr_new(buft);
+    if (!ggml_gallocr_alloc_graph(gal, adj.gf)) die("adjoint galloc failed (lower --r-batch)");
+    fprintf(stderr, "jlens-fit: adjoint graph (%d directions per pass) compute buffer %.2f GiB, nodes %d\n", nb,
+            ggml_gallocr_get_buffer_size(gal, 0) / (1024.0 * 1024.0 * 1024.0), ggml_graph_n_nodes(adj.gf));
+    {
+        std::vector<int32_t> posb((size_t) nl * nb);
+        for (size_t i = 0; i < posb.size(); ++i) posb[i] = (int32_t) (p.skip_first + i % nl);
+        ggml_backend_tensor_set(adj.pos_b, posb.data(), 0, posb.size() * sizeof(int32_t));
+        std::vector<float> s((size_t) nb * nl * nb, 0.0f); // element (b, c) at b + c nb: direction b's columns
+        for (int b = 0; b < nb; ++b)
+            for (int t = 0; t < nl; ++t) s[b + (size_t) (t + b * nl) * nb] = 1.0f;
+        ggml_backend_tensor_set(sel, s.data(), 0, s.size() * sizeof(float));
+    }
+    if (!p.from_file) ggml_backend_tensor_set(ds.dt.tokens, p.ids.data(), 0, n_tokens * sizeof(int32_t));
+
+    acc_config cfg;
+    cfg.skip_first = p.skip_first; cfg.xpos = 1; cfg.n_tokens = n_tokens; cfg.target_layer = target;
+    cfg.kind = 1; cfg.shard = p.shard; cfg.n_shards = p.n_shards;
+    int start_chunk = p.start_chunk;
+    if (!p.in_path.empty() && !wn) {
+        const acc_config prev = acc_load_sites(p.in_path, A, n_embd, n_layer);
+        if (!prev.has_trailer || prev.kind != cfg.kind) die("--in is not an R-lens fit with a lens kind");
+        if (prev.skip_first != cfg.skip_first || prev.xpos != cfg.xpos || prev.n_tokens != cfg.n_tokens)
+            die("--in was fit with different --skip-first / --xpos / --chunk-len");
+        if (prev.target_layer != cfg.target_layer) die("--in was fit with a different --target-layer");
+        if (prev.shard != cfg.shard || prev.n_shards != cfg.n_shards) die("--in holds a different --shard");
+        if (p.extend) {
+            if (start_chunk == 0) die("--extend requires an explicit --start-chunk (region to add)");
+        } else if (prev.next_chunk >= ACC_NOT_RESUMABLE) {
+            die("--in merges shards at uneven progress and cannot be resumed");
+        } else if (start_chunk == 0 && prev.next_chunk > 0) {
+            start_chunk = (int) prev.next_chunk;
+            fprintf(stderr, "jlens-fit: auto-resuming at chunk %d from checkpoint\n", start_chunk);
+        } else if ((uint64_t) start_chunk != prev.next_chunk) {
+            die("--start-chunk does not match checkpoint progress");
+        }
+        fprintf(stderr, "jlens-fit: continuing from %s (%llu probes)\n", p.in_path.c_str(), (unsigned long long) A.probes);
+    }
+    if (!wn) transpose_all(A, n_embd, p.n_threads); // the loop accumulates M^T (see the scatter)
+    cfg.next_chunk = (uint64_t) start_chunk;
+    if (!wn)
+        fprintf(stderr, "jlens-fit: R-lens fit by the batched adjoint, target block %d%s, %d basis directions per chunk in "
+                "passes of %d\n", target, A.sites.size() > 1 ? " (outputs and MLP inputs)" : "", n_dirs, nb);
+
+    std::vector<float> v_host((size_t) n_embd * nl * nb), r_host((size_t) n_embd * nb);
+    std::vector<float> rr_host(A.sites.size() * (target + 1) * (size_t) n_embd * nb);
+    bool red_checked = false;
+    std::mt19937 rng;
+    std::normal_distribution<float> gauss(0.0f, 1.0f);
+    if (p.n_shards > 1) fprintf(stderr, "jlens-fit: shard %d/%d (chunks c %% %d == %d)\n", p.shard, p.n_shards, p.n_shards, p.shard);
+    for (int chunk = start_chunk; chunk < p.n_chunks; ++chunk) {
+        if (chunk % p.n_shards != p.shard) continue;
+        std::seed_seq sq{ (uint32_t) p.seed, (uint32_t) chunk };
+        rng.seed(sq);
+        gauss.reset();
+        if (p.from_file) ggml_backend_tensor_set(ds.dt.tokens, p.ids.data() + (size_t) chunk * p.stride, 0, n_tokens * sizeof(int32_t));
+        const int64_t th0 = ggml_time_us();
+        if (ggml_backend_graph_compute(backend, ds.dt.gf) != GGML_STATUS_SUCCESS) die("dt compute failed");
+        const int64_t th1 = ggml_time_us();
+        std::vector<double> wn_ss(target + 1, 0.0);
+        int64_t t_comp = 0, t_acc = 0;
+        for (int pass = 0; pass < n_dirs / nb; ++pass) {
+            std::fill(v_host.begin(), v_host.end(), 0.0f);
+            for (int b = 0; b < nb; ++b) {
+                float * vb = v_host.data() + (size_t) b * nl * n_embd; // direction b, every live position
+                if (wn) {
+                    std::vector<float> probe(n_embd);
+                    for (auto & x : probe) x = gauss(rng);
+                    for (int t = 0; t < nl; ++t) memcpy(vb + (size_t) t * n_embd, probe.data(), n_embd * sizeof(float));
+                } else {
+                    for (int t = 0; t < nl; ++t) vb[(size_t) t * n_embd + pass * nb + b] = 1.0f;
+                }
+            }
+            ggml_backend_tensor_set(adj.seed, v_host.data(), 0, v_host.size() * sizeof(float));
+            const int64_t t0 = ggml_time_us();
+            if (ggml_backend_graph_compute(backend, adj.gf) != GGML_STATUS_SUCCESS) die("adjoint compute failed");
+            const int64_t t1 = ggml_time_us();
+            // download every block's sums, then scatter them into the rows of M in parallel over blocks (a row is
+            // strided in M's column-major layout: one cache line per element)
+            const size_t per = (size_t) n_embd * nb;
+            for (size_t k = 0; k < A.sites.size(); ++k) {
+                const auto & red = A.sites[k] ? adj.red_mid : adj.red_out;
+                for (int il = 0; il <= target; ++il)
+                    ggml_backend_tensor_get(red[il], rr_host.data() + (k * (target + 1) + il) * per, 0, per * sizeof(float));
+            }
+            for (float x : rr_host) if (!std::isfinite(x)) die("non-finite VJP sum (overflow?)");
+            if (wn) {
+                for (int il = 0; il <= target; ++il)
+                    for (size_t i = 0; i < per; ++i) wn_ss[il] += (double) rr_host[il * per + i] * rr_host[il * per + i];
+            } else {
+                // A.M holds M^T while the fit runs (row `pass nb + b` of M is a contiguous column of M^T)
+                const int n_jobs = (int) A.sites.size() * (target + 1);
+                par_for(n_jobs, p.n_threads, [&](int job) {
+                    float * MT = A.M[job / (target + 1)][job % (target + 1)].data();
+                    for (int b = 0; b < nb; ++b) {
+                        const float * r = rr_host.data() + job * per + (size_t) b * n_embd;
+                        float * dst = MT + ((size_t) pass * nb + b) * n_embd;
+                        for (int64_t j = 0; j < n_embd; ++j) dst[j] += r[j];
+                    }
+                });
+            }
+            if (!red_checked) {
+                // one-time check of the in-graph position sums against block 0's cotangent summed on the host
+                std::vector<float> u((size_t) n_embd * nl * nb);
+                ggml_backend_tensor_get(adj.u_out[0], u.data(), 0, u.size() * sizeof(float));
+                ggml_backend_tensor_get(adj.red_out[0], r_host.data(), 0, r_host.size() * sizeof(float));
+                double e = 0, nrm = 0;
+                for (int b = 0; b < nb; ++b)
+                    for (int64_t j = 0; j < n_embd; ++j) {
+                        double acc = 0;
+                        for (int t = 0; t < nl; ++t) acc += u[j + (size_t) (t + b * nl) * n_embd];
+                        const double df = acc - r_host[j + (size_t) b * n_embd];
+                        e += df * df; nrm += acc * acc;
+                    }
+                fprintf(stderr, "jlens-fit: adjoint reduction check, block 0: rel err %.2e\n", sqrt(e / nrm));
+                if (!(sqrt(e / nrm) < 1e-2)) die("in-graph position sum does not match the cotangent");
+                red_checked = true;
+            }
+            if (!wn) A.probes += nb;
+            const int64_t t2 = ggml_time_us();
+            t_comp += t1 - t0; t_acc += t2 - t1;
+        }
+        if (wn) {
+            FILE * f = fopen(wn_path.c_str(), "a");
+            if (!f) die("cannot open --window-norms file");
+            fprintf(f, "%d", chunk);
+            for (int il = 0; il <= target; ++il) fprintf(f, "\t%.5g", sqrt(wn_ss[il] / nb) / n_valid);
+            fprintf(f, "\n");
+            fclose(f);
+        } else {
+            A.positions += (uint64_t) n_valid; // the chunk's n_embd directions give its summed Jacobian once
+        }
+        fprintf(stderr, "chunk %d/%d: dt %.1f ms, %d passes of %d: compute %.1f ms (%.1f ms per direction), accumulate %.1f ms\n",
+                chunk + 1, p.n_chunks, (th1 - th0) / 1000.0, n_dirs / nb, nb, t_comp / 1000.0, t_comp / 1000.0 / n_dirs,
+                t_acc / 1000.0);
+        cfg.next_chunk = (uint64_t) (chunk + 1);
+        if (!wn && !p.out_path.empty() && p.save_every > 0 && (chunk / p.n_shards + 1) % p.save_every == 0) {
+            transpose_all(A, n_embd, p.n_threads);
+            acc_checkpoint(p.out_path, A, n_embd, cfg, chunk + 1, false);
+            transpose_all(A, n_embd, p.n_threads);
+        }
+    }
+    if (!wn && !p.out_path.empty()) {
+        transpose_all(A, n_embd, p.n_threads);
+        acc_checkpoint(p.out_path, A, n_embd, cfg, p.n_chunks, true);
+        printf("saved accumulators (%llu probes, %llu positions) to %s%s\n", (unsigned long long) A.probes,
+               (unsigned long long) A.positions, p.out_path.c_str(), A.sites.size() > 1 ? " (+ .mid)" : "");
+    }
+    return 0;
+}
+
 int main(int argc, char ** argv) {
     std::string model_path, tokens_str, out_path, in_path, dump_path, compare_path, tokens_file;
     std::string backend_name = "cuda";
@@ -611,6 +889,8 @@ int main(int argc, char ** argv) {
     int acc_batch = 4;                 // --acc-batch: J/R probes staged on the GPU per accumulator update
     bool tangent_check = false;        // --tangent-check: transpose check against the backward graph
     int shard = 0, n_shards = 1;       // --shard i/n
+    int r_batch = 0;                   // --r-batch: R-lens directions per pass of the batched adjoint (0: autodiff path)
+    bool adjoint_check = false;        // --adjoint-check: batched adjoint vs the autodiff backward, then exit
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -648,6 +928,8 @@ int main(int argc, char ** argv) {
         else if (a == "--dim-batch")     dim_batch = atoi(argv[++i]);
         else if (a == "--acc-batch")     acc_batch = atoi(argv[++i]);
         else if (a == "--tangent-check") tangent_check = true;
+        else if (a == "--r-batch")       r_batch = atoi(argv[++i]);
+        else if (a == "--adjoint-check") adjoint_check = true;
         else if (a == "--shard") { if (sscanf(argv[++i], "%d/%d", &shard, &n_shards) != 2 || n_shards < 1 || shard < 0 || shard >= n_shards) die("--shard wants i/n with 0 <= i < n"); }
         else { fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 1; }
     }
@@ -751,6 +1033,18 @@ int main(int argc, char ** argv) {
         return fit_tangent(model, backend, buft, tp);
     }
     if (tangent_check) lrp = slens; // the S-lens is the transpose of the R-lens backward, the K-lens of the J-lens one
+    if ((r_batch > 0 || adjoint_check) && !lrp) die("--r-batch / --adjoint-check are for the R-lens (--lrp)");
+    if (r_batch > 0 && !adjoint_check) {
+        if (target_layer < 0) target_layer = (int) n_layer - 1;
+        if (target_layer >= n_layer) die("--target-layer out of range");
+        tangent_fit_params tp;
+        tp.ids = ids; tp.n_tokens = n_tokens; tp.n_chunks = n_chunks; tp.stride = stride; tp.start_chunk = start_chunk;
+        tp.save_every = save_every; tp.n_probes = n_probes; tp.nb = r_batch; tp.seed = seed; tp.skip_first = skip_first;
+        tp.n_threads = n_threads; tp.xpos = xpos; tp.lrp = true; tp.extend = extend; tp.from_file = !tokens_file.empty();
+        tp.out_path = out_path; tp.in_path = in_path; tp.shard = shard; tp.n_shards = n_shards;
+        tp.mid = mid; tp.basis = basis;
+        return fit_adjoint(model, backend, buft, tp, target_layer, window_norms);
+    }
 
     // VJP seed location: final block output by default, or --target-layer
     // (the paper's default is the penultimate block).
@@ -938,6 +1232,91 @@ int main(int argc, char ** argv) {
     auto harvest = [&]() {
         if (ggml_backend_graph_compute(backend, dt.gf) != GGML_STATUS_SUCCESS) die("dt compute failed");
     };
+
+    // --adjoint-check: the batched adjoint (jlens_build_adjoint, what --r-batch fits with) against this autodiff
+    // backward, on the same leaves, for 2 random cotangents (iid per valid position) in one batch; then exit
+    if (adjoint_check) {
+        const int nbc = 2;
+        ggml_init_params cip = { 4 * ggml_tensor_overhead(), nullptr, true };
+        ggml_context * cctx = ggml_init(cip);
+        jlens_adjoint adj;
+        const bool f16 = !getenv("JLENS_ADJ_F32");
+        if (!jlens_build_adjoint(model, n_tokens, nbc, target_layer, adj, nullptr, mid, f16, skip_first)) die("adjoint graph build failed");
+        const int nl = adj.n_live;
+        printf("adjoint weight products: %s\n", f16 ? "F16 inputs, F32 accumulation" : "F32 (TF32)");
+        ggml_tensor * t_pos_b = ggml_dup_tensor(cctx, adj.pos_b);
+        ggml_tensor * t_seed  = ggml_dup_tensor(cctx, adj.seed);
+        if (!ggml_backend_alloc_ctx_tensors_from_buft(cctx, buft)) die("adjoint input alloc failed");
+        wire(adj.pos_b, t_pos_b);
+        wire(adj.seed,  t_seed);
+        for (int il = 0; il <= target_layer; ++il) { // the dt outputs the LRP graph's leaves alias
+            const jlens_lrp_leaves & src = fwd_lrp.leaves[il];
+            jlens_lrp_leaves & dst = adj.leaves[il];
+            for (int k = 0; k < 4; ++k) wire(dst.rms_inv[k], src.rms_inv[k]);
+            wire(dst.sig_up, src.sig_up); wire(dst.silu_gate, src.silu_gate);
+            wire(dst.qp, src.qp); wire(dst.kp, src.kp); wire(dst.vt, src.vt); wire(dst.P, src.P);
+        }
+        ggml_gallocr_t cgal = ggml_gallocr_new(buft);
+        if (!ggml_gallocr_alloc_graph(cgal, adj.gf)) die("adjoint galloc failed");
+        std::vector<int32_t> posb((size_t) nl * nbc);
+        for (size_t i = 0; i < posb.size(); ++i) posb[i] = (int32_t) (skip_first + i % nl);
+        ggml_backend_tensor_set(adj.pos_b, posb.data(), 0, posb.size() * sizeof(int32_t));
+        harvest();
+        std::mt19937 crng(seed);
+        std::normal_distribution<float> cg(0.0f, 1.0f);
+        const size_t col = (size_t) n_embd * n_tokens;
+        std::vector<float> seeds(col * nbc, 0.0f);
+        for (int b = 0; b < nbc; ++b)
+            for (int t = skip_first; t < n_tokens - 1; ++t)
+                for (int64_t d = 0; d < n_embd; ++d) seeds[b * col + (size_t) t * n_embd + d] = cg(crng);
+        std::vector<int> blocks = { 0, 1, target_layer / 2, target_layer - 1, target_layer };
+        std::vector<std::vector<float>> ref; // [b][block (+ mid)]
+        for (int b = 0; b < nbc; ++b) {
+            ggml_backend_tensor_set(vjp_seed, seeds.data() + b * col, 0, col * sizeof(float));
+            if (ggml_backend_graph_compute(backend, gb) != GGML_STATUS_SUCCESS) die("compute failed");
+            for (int il : blocks) {
+                ref.emplace_back(col);
+                ggml_backend_tensor_get(u_t[il], ref.back().data(), 0, col * sizeof(float));
+                if (mid) { ref.emplace_back(col); ggml_backend_tensor_get(u_m[il], ref.back().data(), 0, col * sizeof(float)); }
+            }
+        }
+        // the adjoint's seed: the live positions of each direction (the autodiff seed is zero elsewhere)
+        const size_t lcol = (size_t) n_embd * nl;
+        std::vector<float> lseeds(lcol * nbc);
+        for (int b = 0; b < nbc; ++b)
+            memcpy(lseeds.data() + b * lcol, seeds.data() + b * col + (size_t) skip_first * n_embd, lcol * sizeof(float));
+        ggml_backend_tensor_set(adj.seed, lseeds.data(), 0, lseeds.size() * sizeof(float));
+        if (ggml_backend_graph_compute(backend, adj.gf) != GGML_STATUS_SUCCESS) die("adjoint compute failed");
+        double worst = 0;
+        size_t r = 0;
+        std::vector<float> got(lcol * nbc);
+        for (int b = 0; b < nbc; ++b)
+            for (int il : blocks)
+                for (int k = 0; k < (mid ? 2 : 1); ++k, ++r) {
+                    ggml_backend_tensor_get(k ? adj.u_mid[il] : adj.u_out[il], got.data(), 0, got.size() * sizeof(float));
+                    double e = 0, nrm = 0; // at the live positions (the lens's sources)
+                    for (size_t i = 0; i < lcol; ++i) {
+                        const double ref_i = ref[r][(size_t) skip_first * n_embd + i];
+                        const double d = (double) got[b * lcol + i] - ref_i;
+                        e += d * d; nrm += ref_i * ref_i;
+                    }
+                    const double rel = sqrt(e / nrm);
+                    worst = std::max(worst, rel);
+                    printf("direction %d, block %2d %s: |adjoint - autodiff| / |autodiff| = %.2e\n", b, il, k ? "MLP input" : "output   ", rel);
+                }
+        // timing: the adjoint pass vs the autodiff backward (forward nodes skipped), per direction
+        const int reps = 3;
+        int64_t ta = ggml_time_us();
+        for (int i = 0; i < reps; ++i) ggml_backend_graph_compute(backend, adj.gf);
+        ta = ggml_time_us() - ta;
+        ggml_cgraph * gbo = backward_only(gb, fwd.gf);
+        int64_t tb = ggml_time_us();
+        for (int i = 0; i < reps; ++i) ggml_backend_graph_compute(backend, gbo);
+        tb = ggml_time_us() - tb;
+        printf("worst relative difference %.2e %s; per direction: adjoint %.1f ms, autodiff backward %.1f ms\n", worst,
+               worst < (f16 ? 3e-3 : 1e-3) ? "(OK)" : "(TOO LARGE - investigate)", ta / 1000.0 / reps / nbc, tb / 1000.0 / reps);
+        return 0;
+    }
 
     // outer-product graph for the rank-n_tokens accumulator updates:
     //   P = out_prod(V, U)  [n_embd, n_embd],  P[i,j] = sum_k V[i,k]*U[j,k] = (V U^T)[i,j]

@@ -5752,6 +5752,12 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
                 }
             } break;
         case GGML_OP_OUT_PROD:
+            if (op->src[1]->type == GGML_TYPE_F16) {
+                // F16 GEMM path: 2D, src0 F16 or a contiguous type with an F16 dequantizer
+                return op->type == GGML_TYPE_F32 && op->ne[2] == 1 && op->ne[3] == 1 &&
+                       op->src[0]->ne[2] == 1 && op->src[0]->ne[3] == 1 && ggml_is_contiguous(op->src[0]) &&
+                       (op->src[0]->type == GGML_TYPE_F16 || ggml_get_to_fp16_cuda(op->src[0]->type) != nullptr);
+            }
             return op->type == GGML_TYPE_F32 && op->src[1]->type == GGML_TYPE_F32 &&
                    (op->src[0]->type == GGML_TYPE_F32 ||
                     // quantized src0 is dequantized to a contiguous f32 staging buffer,

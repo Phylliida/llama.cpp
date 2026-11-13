@@ -31,7 +31,7 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
-    GGML_ASSERT(src1->type == GGML_TYPE_F32);
+    GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_F16);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
 
     GGML_ASSERT(ne01 == ne11);
@@ -45,6 +45,47 @@ void ggml_cuda_out_prod(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     GGML_ASSERT(ne3 == src1->ne[3]);
 
     cudaStream_t   stream = ctx.stream();
+
+    // F16 src1 (an activation the caller cast, e.g. a per-column-scaled cotangent) with a quantized or F16 src0, 2D:
+    // src0 dequantized to F16 in chunks along the contraction dimension, then a tensor-core GEMM with F32
+    // accumulation. On consumer Ampere that is twice the TF32 rate of the F32 path below, at the same 10-bit mantissa
+    if (src1->type == GGML_TYPE_F16) {
+        GGML_ASSERT(ne2 == 1 && ne3 == 1 && ne02 == 1 && ne03 == 1);
+        GGML_ASSERT(ggml_is_contiguous(src0));
+        const to_fp16_cuda_t to_fp16 = src0->type != GGML_TYPE_F16 ? ggml_get_to_fp16_cuda(src0->type) : nullptr;
+        GGML_ASSERT(src0->type == GGML_TYPE_F16 || to_fp16 != nullptr);
+        GGML_ASSERT(ne00 % ggml_blck_size(src0->type) == 0);
+        const bool    t1  = ggml_is_transposed(src1);
+        const int64_t ldb = (t1 ? nb10 : nb11) / sizeof(half);
+        GGML_ASSERT((t1 ? nb11 : nb10) == sizeof(half));
+        const int64_t k_chunk = to_fp16 ? std::max<int64_t>(1, std::min<int64_t>(ne01, 64ll*1024*1024 / ne00)) : ne01;
+        ggml_cuda_pool_alloc<half> src0_f16;
+        if (to_fp16) src0_f16.alloc(ctx.pool(), k_chunk*ne00);
+        cublasHandle_t handle = ctx.cublas_handle();
+        const float alpha = 1.0f;
+        for (int64_t k0 = 0; k0 < ne01; k0 += k_chunk) {
+            const int64_t k_len = std::min(k_chunk, ne01 - k0);
+            const float beta = k0 == 0 ? 0.0f : 1.0f;
+            const half * a;
+            if (to_fp16) {
+                const size_t byte_off = (size_t) k0*ne00 / ggml_blck_size(src0->type) * ggml_type_size(src0->type);
+                to_fp16((const char *) src0->data + byte_off, src0_f16.get(), k_len*ne00, stream);
+                CUDA_CHECK(cudaGetLastError());
+                a = src0_f16.get();
+            } else {
+                a = (const half *) src0->data + k0*nb01/sizeof(half);
+            }
+            const half * b = (const half *) src1->data + k0*nb11/sizeof(half);
+            CUBLAS_CHECK(
+                cublasGemmEx(handle, CUBLAS_OP_N, t1 ? CUBLAS_OP_N : CUBLAS_OP_T,
+                        ne0, ne1, k_len,
+                        &alpha, a, CUDA_R_16F, ne00,
+                                b, CUDA_R_16F, ldb,
+                        &beta,  dst->data, CUDA_R_32F, nb1/sizeof(float),
+                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+        }
+        return;
+    }
 
     const float * src0_d = (const float *) src0->data;
     const float * src1_d = (const float *) src1->data;

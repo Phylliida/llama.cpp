@@ -204,6 +204,30 @@ bool jlens_build_forward_tangent(const jlens_weights & m, int n_tokens, int n_ba
                                  ggml_tensor * sel = nullptr, bool reduce_mid = false, int n_blocks = -1);
 // n_blocks: build only blocks [0, n_blocks) (-1: all); dl_out / dl_mid / red_* then have n_blocks entries
 
+// The R-lens backward written out as the adjoint (transpose) of the LRP block map, for n_batch cotangent directions per
+// pass: the VJPs ggml autodiff computes on jlens_build_forward_lrp's graph, but each weight's dequantization is shared
+// by the batch and no forward node is built. Reads only the dt leaves: `leaves` are graph inputs [target + 1] that the
+// caller wires to jlens_build_forward_dt's outputs (as jlens_lrp_forward's). Cotangent columns are direction-major
+// (direction b at columns [b nl, (b + 1) nl)). Only the live positions [skip_first, n_tokens - 1) are carried (nl of
+// them): the seeded targets, which are also every source a lens sums over; earlier positions never receive a cotangent
+// that flows back to them, and the last one none at all.
+struct jlens_adjoint {
+    ggml_context * gctx  = nullptr;
+    ggml_cgraph  * gf    = nullptr;
+    int            first = 0, n_live = 0; // live positions [first, first + n_live)
+    ggml_tensor  * pos_b = nullptr; // i32 [n_live * n_batch]: each column's position (first + i % n_live), for the rope adjoint
+    ggml_tensor  * seed  = nullptr; // f32 [n_embd, n_live * n_batch]: cotangent at the target block's output
+    std::vector<jlens_lrp_leaves> leaves;        // [target + 1]
+    std::vector<ggml_tensor *> u_out, u_mid;     // [target + 1]: cotangent at each block's output / MLP input
+    std::vector<ggml_tensor *> red_out, red_mid; // with sel: out_prod(cotangent, sel) [n_embd, k], marked outputs
+};
+// sel (optional, [k, n_live * n_batch]): reduce each cotangent to out_prod(u, sel) right after its block (u_* are
+// then not outputs, except the first and last u_out); without sel every u_* is an output. mid: also the MLP inputs.
+// u_out[target] is the seed itself (J_target = I). f16: weight products as F16 tensor-core GEMMs with F32 accumulation
+// on per-column-scaled cotangents (else F32 / TF32 GEMMs, as ggml autodiff's backward).
+bool jlens_build_adjoint(const jlens_weights & m, int n_tokens, int n_batch, int target, jlens_adjoint & out,
+                         ggml_tensor * sel = nullptr, bool mid = false, bool f16 = true, int skip_first = 0);
+
 // steering-vector optimization graph: forward with a learnable vector v [n_embd] added to every
 // position after block steer_layer, full head, and a soft-label cross-entropy loss against
 // labels [n_vocab, n_tokens] (one distribution per row). v is the only PARAM, so the backward
