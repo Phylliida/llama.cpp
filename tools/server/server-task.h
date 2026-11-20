@@ -196,16 +196,20 @@ struct server_task {
 
     // used by SERVER_TASK_TYPE_KV_SPLICE2 (POST /kv/splice2, or /kv/splice with "request"): build the cache of the
     // next request from pieces of cached conversations, evaluating only the tokens between them
-    struct kv_splice2_piece {
-        bool          has_ctx = false; // src is a request (src_ctx) rather than a reply (reply)
-        server_tokens src_ctx;
+    struct kv_splice2_source {
+        bool          has_ctx = false; // a request's conversation (ctx) rather than the one that wrote a reply (reply)
+        server_tokens ctx;
         std::string   reply;
-        std::string   anchor;
+    };
+    struct kv_splice2_piece {
+        size_t      src = 0; // index in sources
+        std::string anchor;
     };
     struct kv_splice2_params {
         int id_slot = -1;
         server_tokens request;
-        std::vector<kv_splice2_piece> pieces;
+        std::vector<kv_splice2_source> sources;
+        std::vector<kv_splice2_piece>  pieces;
         int32_t min_tokens  = 16;   // a shorter piece is evaluated instead
         int32_t max_advance = 2048; // advance a checkpoint over at most this many tokens to reach a piece's end
     };

@@ -196,8 +196,8 @@ bool llama_memory_hybrid::span_replace(llama_seq_id seq_id, llama_pos p0, llama_
 
     if (rpos >= p1) {
         mem_recr->seq_add(seq_id, p1, -1, delta);
-    } else if (rpos >= p0) {
-        // the span reached the end of the sequence: the state now ends where the attention cells do
+    } else if (rpos + 1 >= p0) {
+        // the span reached or was appended at the end of the sequence: the state now ends where the attention cells do
         const llama_pos last = mem_attn->seq_pos_max(seq_id);
         mem_recr->seq_add(seq_id, rpos, rpos + 1, last - rpos);
     }

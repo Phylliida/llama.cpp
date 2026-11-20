@@ -2420,28 +2420,45 @@ private:
             r_anchor[i] = (std::upper_bound(Rv.off.begin(), Rv.off.end(), hits[0]) - Rv.off.begin()) - 1;
         }
 
-        // 1. the pieces, in order: load each source, place the piece, take its rows and its recurrent state
+        // 1. the pieces: load each source once and match its pieces while it is loaded (rules 1-3 and 5), taking their
+        // rows. Sources go in the order of their first piece, the last piece's source last
         std::vector<kv2_placed> placed(np);
         std::vector<bool> ok(np, false);
-        size_t prev_end = 0;
+        std::vector<llama_tokens> src_tokens(p.sources.size()); // each source's tokens, for its checkpoints in step 2
+        std::vector<size_t> order;
         for (size_t i = 0; i < np; ++i) {
-            if (r_anchor[i] < 0) {
-                continue;
+            if (r_anchor[i] >= 0 && std::find(order.begin(), order.end(), p.pieces[i].src) == order.end()) {
+                order.push_back(p.pieces[i].src);
             }
-            const auto & pc = p.pieces[i];
-            if ((size_t) r_anchor[i] < prev_end) {
-                why[i] = "the anchor comes before the end of the previous piece";
-                continue;
+        }
+        for (size_t i = np; i-- > 0; ) {
+            if (r_anchor[i] >= 0) {
+                std::stable_partition(order.begin(), order.end(), [&](size_t s) { return s != p.pieces[i].src; });
+                break;
             }
+        }
+        for (const size_t s : order) {
+            std::vector<size_t> mine; // the source's pieces that have an anchor in the request
+            for (size_t i = 0; i < np; ++i) {
+                if (r_anchor[i] >= 0 && p.pieces[i].src == s) {
+                    mine.push_back(i);
+                }
+            }
+            auto skip_all = [&](const std::string & reason) {
+                for (const size_t i : mine) {
+                    why[i] = reason;
+                }
+            };
 
             // the source conversation
+            const auto & src = p.sources[s];
             server_tokens src_ctx;
-            if (pc.has_ctx) {
-                src_ctx = pc.src_ctx.clone();
+            if (src.has_ctx) {
+                src_ctx = src.ctx.clone();
             } else {
                 llama_tokens toks;
-                if (!kv_reply_find(slot, pc.reply, toks)) {
-                    why[i] = "no cached conversation has this reply";
+                if (!kv_reply_find(slot, src.reply, toks)) {
+                    skip_all("no cached conversation has this reply");
                     continue;
                 }
                 src_ctx = server_tokens(toks, mctx != nullptr);
@@ -2457,134 +2474,157 @@ private:
                 return false;
             }
             if (S.empty() || slot.prompt.tokens.get_common_prefix(src_ctx) == 0) {
-                why[i] = "the source conversation is not cached";
+                skip_all("the source conversation is not cached");
                 continue;
             }
             const size_t S_cached = (size_t) std::max<llama_pos>(0, llama_memory_seq_pos_max(mem, slot.id) + 1);
-
-            // the anchor in the source: exactly once, on a token boundary
             const kv_splice_view Sv = kv_splice_make_view(slot.prompt.tokens);
-            std::vector<size_t> hits;
-            for (size_t q = Sv.text.find(pc.anchor); q != std::string::npos; q = Sv.text.find(pc.anchor, q + 1)) {
-                hits.push_back(q);
-            }
-            if (hits.size() != 1) {
-                why[i] = "the anchor occurs " + std::to_string(hits.size()) + " times in the source";
-                continue;
-            }
-            // the piece starts at the first point of the anchor's text where both sides start a token (a label's
-            // trailing space can be glued to the anchor's first word on one side only)
-            int64_t r0_tok = -1, s0_tok = -1;
-            for (size_t dc = 0; dc < std::min<size_t>(pc.anchor.size(), 64) && r0_tok < 0; ++dc) {
-                const auto ir = std::lower_bound(Rv.off.begin(), Rv.off.end(), (size_t) r_char[i] + dc);
-                const auto is = std::lower_bound(Sv.off.begin(), Sv.off.end(), hits[0] + dc);
-                if (ir != Rv.off.end() && *ir == (size_t) r_char[i] + dc && is != Sv.off.end() && *is == hits[0] + dc) {
-                    r0_tok = ir - Rv.off.begin();
-                    s0_tok = is - Sv.off.begin();
-                }
-            }
-            if (r0_tok < 0) {
-                why[i] = "no token boundary in the first 64 characters of the anchor is shared by the request and the source";
-                continue;
-            }
+            src_tokens[s] = S;
 
-            // run while both sides have the same tokens, up to the next anchor, the source's cached end, the request's end
-            size_t r_stop = R.size();
-            for (size_t j = i + 1; j < np; ++j) {
-                if (r_anchor[j] >= 0) {
-                    r_stop = std::min(r_stop, (size_t) r_anchor[j]);
-                    break;
+            for (const size_t i : mine) {
+                const auto & pc = p.pieces[i];
+
+                // the anchor in the source: exactly once, on a token boundary
+                std::vector<size_t> hits;
+                for (size_t q = Sv.text.find(pc.anchor); q != std::string::npos; q = Sv.text.find(pc.anchor, q + 1)) {
+                    hits.push_back(q);
                 }
+                if (hits.size() != 1) {
+                    why[i] = "the anchor occurs " + std::to_string(hits.size()) + " times in the source";
+                    continue;
+                }
+                // the piece starts at the first point of the anchor's text where both sides start a token (a label's
+                // trailing space can be glued to the anchor's first word on one side only)
+                int64_t r0_tok = -1, s0_tok = -1;
+                for (size_t dc = 0; dc < std::min<size_t>(pc.anchor.size(), 64) && r0_tok < 0; ++dc) {
+                    const auto ir = std::lower_bound(Rv.off.begin(), Rv.off.end(), (size_t) r_char[i] + dc);
+                    const auto is = std::lower_bound(Sv.off.begin(), Sv.off.end(), hits[0] + dc);
+                    if (ir != Rv.off.end() && *ir == (size_t) r_char[i] + dc && is != Sv.off.end() && *is == hits[0] + dc) {
+                        r0_tok = ir - Rv.off.begin();
+                        s0_tok = is - Sv.off.begin();
+                    }
+                }
+                if (r0_tok < 0) {
+                    why[i] = "no token boundary in the first 64 characters of the anchor is shared by the request and the source";
+                    continue;
+                }
+
+                // run while both sides have the same tokens, up to the next anchor, the source's cached end, the request's end
+                size_t r_stop = R.size();
+                for (size_t j = i + 1; j < np; ++j) {
+                    if (r_anchor[j] >= 0) {
+                        r_stop = std::min(r_stop, (size_t) r_anchor[j]);
+                        break;
+                    }
+                }
+                const size_t r0 = r0_tok;
+                const size_t s0 = s0_tok;
+                size_t n = 0;
+                while (r0 + n < r_stop && s0 + n < S_cached && R[r0 + n] == S[s0 + n]) {
+                    n++;
+                }
+                if (n < (size_t) std::max(1, p.min_tokens)) {
+                    why[i] = "only " + std::to_string(n) + " tokens match from the anchor (min_tokens " + std::to_string(p.min_tokens) + ")";
+                    continue;
+                }
+
+                auto & pl = placed[i];
+                pl.r0 = r0; pl.r1 = r0 + n;
+                pl.s0 = s0; pl.s1 = s0 + n;
+
+                const int64_t t_ex = ggml_time_us();
+                pl.blob.resize(llama_memory_seq_span_export(mem, slot.id, pl.s0, pl.s1, nullptr, 0));
+                if (pl.blob.empty() || llama_memory_seq_span_export(mem, slot.id, pl.s0, pl.s1, pl.blob.data(), pl.blob.size()) != pl.blob.size()) {
+                    why[i] = "exporting its cache entries failed";
+                    continue;
+                }
+                t_export += ms_since(t_ex);
+
+                // a piece that runs to the source's end takes the source's own final state
+                if (pl.s1 == S_cached) {
+                    pl.state.resize(llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    llama_state_seq_get_data_ext(ctx_tgt, pl.state.data(), pl.state.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    pl.state_at = pl.s1;
+                }
+
+                ok[i] = true;
             }
-            const size_t r0 = r0_tok;
-            const size_t s0 = s0_tok;
-            if (r0 < prev_end) {
+        }
+
+        // rule 4: a piece's anchor comes after the end of the previous piece placed
+        int i_last = -1;
+        for (size_t i = 0, prev_end = 0; i < np; ++i) {
+            if (!ok[i]) {
+                continue;
+            }
+            if ((size_t) r_anchor[i] < prev_end) {
+                ok[i]  = false;
                 why[i] = "the anchor comes before the end of the previous piece";
                 continue;
             }
-            size_t n = 0;
-            while (r0 + n < r_stop && s0 + n < S_cached && R[r0 + n] == S[s0 + n]) {
-                n++;
-            }
-            if (n < (size_t) std::max(1, p.min_tokens)) {
-                why[i] = "only " + std::to_string(n) + " tokens match from the anchor (min_tokens " + std::to_string(p.min_tokens) + ")";
-                continue;
-            }
-
-            auto & pl = placed[i];
-            pl.r0 = r0; pl.r1 = r0 + n;
-            pl.s0 = s0; pl.s1 = s0 + n;
-
-            const int64_t t_ex = ggml_time_us();
-            pl.blob.resize(llama_memory_seq_span_export(mem, slot.id, pl.s0, pl.s1, nullptr, 0));
-            if (pl.blob.empty() || llama_memory_seq_span_export(mem, slot.id, pl.s0, pl.s1, pl.blob.data(), pl.blob.size()) != pl.blob.size()) {
-                why[i] = "exporting its cache entries failed";
-                continue;
-            }
-            t_export += ms_since(t_ex);
-            const int64_t t_st = ggml_time_us();
-
-            // the source's recurrent state at the piece's end: its own final state, a checkpoint there, or the latest
-            // checkpoint before it advanced over the source's tokens (or used as it is if that is too far)
-            if (pl.s1 == S_cached) {
-                pl.state.resize(llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                llama_state_seq_get_data_ext(ctx_tgt, pl.state.data(), pl.state.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                pl.state_at = pl.s1;
-            } else {
-                const common_prompt_checkpoint * best = nullptr;
-                auto consider = [&](const std::list<common_prompt_checkpoint> & ckpts, const server_tokens & owner) {
-                    for (const auto & ck : ckpts) {
-                        if (ck.n_tokens <= 0 || (size_t) ck.n_tokens > pl.s1 || ck.data_tgt.empty()) {
-                            continue;
-                        }
-                        // a checkpoint of any conversation whose tokens up to it are the source's
-                        if (&owner != &slot.prompt.tokens && owner.get_common_prefix(slot.prompt.tokens) < (size_t) ck.n_tokens) {
-                            continue;
-                        }
-                        if (!best || ck.n_tokens > best->n_tokens) {
-                            best = &ck;
-                        }
-                    }
-                };
-                consider(slot.prompt.checkpoints, slot.prompt.tokens);
-                for (const auto & st : prompt_cache->states) {
-                    consider(st.prompt.checkpoints, st.prompt.tokens);
-                }
-                if (best) {
-                    pl.state    = best->data_tgt;
-                    pl.state_at = best->n_tokens;
-                    const int64_t gap = (int64_t) pl.s1 - best->n_tokens;
-                    if (gap > 0 && gap <= p.max_advance) {
-                        // advance: keep a copy of the source in the RAM cache, then evaluate its tokens up to s1
-                        const int64_t t_adv = ggml_time_us();
-                        slot.prompt_save(*prompt_cache);
-                        const size_t c = best->n_tokens;
-                        const size_t sz = pl.state.size();
-                        if (llama_state_seq_set_data_ext(ctx_tgt, pl.state.data(), sz, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == sz &&
-                            llama_memory_seq_rm(mem, slot.id, c, -1) && kv2_eval(slot, S, c, pl.s1)) {
-                            pl.state.resize(llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                            llama_state_seq_get_data_ext(ctx_tgt, pl.state.data(), pl.state.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
-                            pl.state_at = pl.s1;
-                            pl.advanced = gap;
-                        } else {
-                            pl.advanced = -gap;
-                        }
-                        // the slot's copy is now cut at s1: drop it (the full one is in the RAM cache)
-                        slot.prompt_clear();
-                        t_advance += ms_since(t_adv);
-                    } else {
-                        pl.advanced = -gap;
-                    }
-                }
-            }
-
-            t_state += ms_since(t_st);
-
-            ok[i] = true;
-            prev_end = pl.r1;
+            prev_end = placed[i].r1;
+            i_last   = (int) i;
         }
 
-        // 2. the request's prefix: load its conversation and cut it back to a state the gaps can start from
+        // 2. recurrent states. A piece takes its source's state where it is exact: at the source's end (above) or at a
+        // checkpoint at the piece's end, of any cached conversation with the source's tokens up to it. The last piece's
+        // state is the only one the slot keeps, so it may also come from the latest checkpoint before its end, advanced
+        // over at most max_advance tokens or used as it is (never one from after it). The gap after any other piece
+        // starts from the state built so far
+        const int64_t t_st = ggml_time_us();
+        for (size_t i = 0; i < np; ++i) {
+            auto & pl = placed[i];
+            if (!ok[i] || !pl.state.empty()) {
+                continue;
+            }
+            const server_tokens Sst(src_tokens[p.pieces[i].src], mctx != nullptr);
+            const common_prompt_checkpoint * best = nullptr;
+            auto consider = [&](const server_prompt & owner) {
+                const size_t lcp = owner.tokens.get_common_prefix(Sst);
+                for (const auto & ck : owner.checkpoints) {
+                    if (ck.n_tokens > 0 && (size_t) ck.n_tokens <= std::min(lcp, pl.s1) && !ck.data_tgt.empty() &&
+                            (!best || ck.n_tokens > best->n_tokens)) {
+                        best = &ck;
+                    }
+                }
+            };
+            consider(slot.prompt);
+            for (const auto & st : prompt_cache->states) {
+                consider(st.prompt);
+            }
+            if (!best || ((size_t) best->n_tokens != pl.s1 && (int) i != i_last)) {
+                continue;
+            }
+            pl.state    = best->data_tgt; // a copy: loading a conversation below can free the checkpoint
+            pl.state_at = best->n_tokens;
+            const int64_t gap = (int64_t) pl.s1 - pl.state_at;
+            pl.advanced = -gap;
+            if (gap == 0 || gap > p.max_advance) {
+                continue;
+            }
+
+            // advance: put the source in the slot (a full copy stays in the RAM cache), evaluate its tokens up to s1
+            const int64_t t_adv = ggml_time_us();
+            kv_splice_load(slot, Sst);
+            const size_t c  = pl.state_at;
+            const size_t sz = pl.state.size();
+            if (slot.prompt.tokens.get_common_prefix(Sst) >= pl.s1) {
+                slot.prompt_save(*prompt_cache);
+                if (llama_state_seq_set_data_ext(ctx_tgt, pl.state.data(), sz, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == sz &&
+                    llama_memory_seq_rm(mem, slot.id, c, -1) && kv2_eval(slot, src_tokens[p.pieces[i].src], c, pl.s1)) {
+                    pl.state.resize(llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
+                    llama_state_seq_get_data_ext(ctx_tgt, pl.state.data(), pl.state.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+                    pl.state_at = pl.s1;
+                    pl.advanced = gap;
+                }
+                // the slot's copy is now cut at s1: drop it
+                slot.prompt_clear();
+            }
+            t_advance += ms_since(t_adv);
+        }
+        t_state += ms_since(t_st);
+
+        // 3. the request's prefix: load its conversation and cut it back to a state the gaps can start from
         const int64_t t_pre = ggml_time_us();
         kv_splice_load(slot, Rst);
         const size_t P = slot.prompt.tokens.get_common_prefix(Rst);
@@ -2634,7 +2674,7 @@ private:
 
         t_prefix += ms_since(t_pre);
 
-        // 3. build: evaluate each gap, insert each piece and take its recurrent state
+        // 4. build: evaluate each gap, insert each piece and take its recurrent state
         size_t cursor = c;
         size_t copied = 0, prefilled = 0;
         int last = -1;
@@ -2670,20 +2710,17 @@ private:
                 return false;
             }
 
-            // the recurrent state after the piece: its source's, or (without one) the current one moved along
-            if (pl.state.empty()) {
-                pl.state.resize(llama_state_seq_get_size_ext(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY));
-                llama_state_seq_get_data_ext(ctx_tgt, pl.state.data(), pl.state.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+            // the recurrent state after the piece: its source's, also kept as a checkpoint at the piece's end so a later
+            // request can roll back to it; without one, the current state, which the insert moved to the piece's end
+            if (!pl.state.empty()) {
+                if (!kv2_state_at(pl.state, (llama_pos) pl.r1 - 1) ||
+                    llama_state_seq_set_data_ext(ctx_tgt, pl.state.data(), pl.state.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != pl.state.size()) {
+                    slot.prompt_clear();
+                    err = "setting the recurrent state after piece " + std::to_string(i) + " failed";
+                    return false;
+                }
             }
-            if (!kv2_state_at(pl.state, (llama_pos) pl.r1 - 1) ||
-                llama_state_seq_set_data_ext(ctx_tgt, pl.state.data(), pl.state.size(), slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) != pl.state.size()) {
-                slot.prompt_clear();
-                err = "setting the recurrent state after piece " + std::to_string(i) + " failed";
-                return false;
-            }
-
-            // a checkpoint at the piece's end, so a later request can roll back to it
-            if (params_base.n_ctx_checkpoints > 0) {
+            if (!pl.state.empty() && params_base.n_ctx_checkpoints > 0) {
                 while (slot.prompt.checkpoints.size() >= (size_t) params_base.n_ctx_checkpoints) {
                     slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
                 }
@@ -2718,6 +2755,7 @@ private:
 
         json rec = json::object();
         if (last >= 0) {
+            // the last piece's own state, or (state_at -1) the one built before it, carried over
             rec["from"]     = "piece " + std::to_string(last);
             rec["at"]       = (int64_t) placed[last].state_at;
             rec["advanced"] = placed[last].advanced;
@@ -6105,23 +6143,39 @@ void server_routes::init_routes() {
         task.kv_splice2.min_tokens  = json_value(body, "min_tokens", 16);
         task.kv_splice2.max_advance = json_value(body, "max_advance", 2048);
         task.kv_splice2.request     = render(body.at("request"), "the request");
-        if (body.contains("pieces")) {
-            int k = 0;
-            for (const auto & pj : body.at("pieces")) {
-                server_task::kv_splice2_piece pc;
-                pc.anchor = json_value(pj, "anchor", std::string());
-                const json src = json_value(pj, "src", json::object());
-                if (src.contains("request")) {
-                    pc.has_ctx = true;
-                    pc.src_ctx = render(src.at("request"), "the source request of piece " + std::to_string(k));
-                } else if (src.contains("reply")) {
-                    pc.reply = src.at("reply").get<std::string>();
-                } else {
-                    throw std::invalid_argument("piece " + std::to_string(k) + " needs \"src\": {\"request\": ...} or {\"reply\": ...}");
-                }
-                task.kv_splice2.pieces.push_back(std::move(pc));
-                k++;
+
+        // sources: {"request": body} or {"reply": text}, listed in "sources" or given inline as a piece's "src"
+        auto & sources = task.kv_splice2.sources;
+        auto add_source = [&](const json & src, const std::string & what) {
+            server_task::kv_splice2_source s;
+            if (src.is_object() && src.contains("request")) {
+                s.has_ctx = true;
+                s.ctx     = render(src.at("request"), what);
+            } else if (src.is_object() && src.contains("reply") && src.at("reply").is_string()) {
+                s.reply = src.at("reply").get<std::string>();
+            } else {
+                throw std::invalid_argument(what + " must be {\"request\": ...} or {\"reply\": ...}");
             }
+            sources.push_back(std::move(s));
+            return sources.size() - 1;
+        };
+        for (const auto & src : json_value(body, "sources", json::array())) {
+            add_source(src, "source " + std::to_string(sources.size()));
+        }
+        const size_t n_listed = sources.size();
+        for (const auto & pj : json_value(body, "pieces", json::array())) {
+            const std::string what = "piece " + std::to_string(task.kv_splice2.pieces.size());
+            server_task::kv_splice2_piece pc;
+            pc.anchor = json_value(pj, "anchor", std::string());
+            const json src = pj.contains("src") ? pj.at("src") : json();
+            if (src.is_number_integer() && src.get<int64_t>() >= 0 && (size_t) src.get<int64_t>() < n_listed) {
+                pc.src = (size_t) src.get<int64_t>();
+            } else if (src.is_object()) {
+                pc.src = add_source(src, "the source of " + what);
+            } else {
+                throw std::invalid_argument(what + " needs \"src\": an index in \"sources\", or a source");
+            }
+            task.kv_splice2.pieces.push_back(std::move(pc));
         }
 
         auto & rd = res->rd;
