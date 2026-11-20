@@ -3994,7 +3994,33 @@ static bool ggml_cuda_graph_update_required(ggml_backend_cuda_context * cuda_ctx
     return res;
 }
 
-static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
+// false if the driver has no VRAM for the executable graph (VRAM that other processes took after startup, or pools
+// that grew): the caller then runs the graph directly, as during warmup
+static bool ggml_cuda_graph_instantiate(ggml_backend_cuda_context * cuda_ctx, ggml_cuda_graph * graph) {
+    const cudaError_t err = cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0);
+    if (err != cudaErrorMemoryAllocation) {
+        CUDA_CHECK(err);
+        return true;
+    }
+    (void) cudaGetLastError();
+    graph->instance = nullptr;
+    CUDA_CHECK(cudaGraphDestroy(graph->graph));
+    graph->graph = nullptr;
+    graph->disable_due_to_oom = true;
+
+    static std::atomic<int> n_fail[GGML_CUDA_MAX_DEVICES] = {};
+    const int n = ++n_fail[cuda_ctx->device];
+    if (n == 1 || n % 1000 == 0) {
+        size_t free = 0, total = 0;
+        CUDA_CHECK(cudaMemGetInfo(&free, &total));
+        GGML_LOG_WARN("%s: CUDA%d: out of VRAM for a CUDA graph (%zu MiB free; failure %d, logged every 1000): running "
+            "it without one (slower). Did other processes on this GPU grow since startup?\n",
+            __func__, cuda_ctx->device, free >> 20, n);
+    }
+    return false;
+}
+
+static bool ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
 #if CUDART_VERSION >= 12000
@@ -4016,10 +4042,10 @@ static void ggml_cuda_graph_update_executable(ggml_backend_cuda_context * cuda_c
         (void)cudaGetLastError();
         CUDA_CHECK(cudaGraphExecDestroy(graph->instance));
         graph->instance = nullptr;
-        CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
-    } else {
-        GGML_ASSERT(stat == cudaSuccess);
+        return ggml_cuda_graph_instantiate(cuda_ctx, graph);
     }
+    GGML_ASSERT(stat == cudaSuccess);
+    return true;
 }
 #endif // USE_CUDA_GRAPH
 
@@ -5888,11 +5914,17 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 
     if (use_cuda_graph) {
         ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
+        bool ok = true;
         if (graph->instance == nullptr) { // Create executable graph from captured graph.
-            CUDA_CHECK(cudaGraphInstantiate(&graph->instance, graph->graph, NULL, NULL, 0));
+            ok = ggml_cuda_graph_instantiate(cuda_ctx, graph);
         }
-        if (cuda_graph_update_required) { // Update graph executable
-            ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+        if (ok && cuda_graph_update_required) { // Update graph executable
+            ok = ggml_cuda_graph_update_executable(cuda_ctx, graph_key);
+        }
+        if (!ok) {
+            // the capture only recorded the kernels: run them now
+            ggml_cuda_graph_evaluate_and_capture(cuda_ctx, cgraph, false, false, graph_key);
+            return;
         }
         // Launch graph
         CUDA_CHECK(cudaGraphLaunch(graph->instance, cuda_ctx->stream()));
