@@ -1892,6 +1892,26 @@ private:
         return v;
     }
 
+    // whether an exported span (llama_memory_seq_span_export) holds exactly one cache entry per position in [p0, p1)
+    static bool kv_splice_one_per_token(const std::vector<uint8_t> & blob, llama_pos p0, llama_pos p1) {
+        uint32_t n_cells = 0;
+        if (blob.size() < 16) {
+            return false;
+        }
+        memcpy(&n_cells, blob.data() + 12, sizeof(n_cells));
+        if (n_cells != (uint32_t) (p1 - p0) || blob.size() < 16 + (size_t) n_cells*sizeof(llama_pos)) {
+            return false;
+        }
+        for (uint32_t j = 0; j < n_cells; ++j) {
+            llama_pos pos;
+            memcpy(&pos, blob.data() + 16 + j*sizeof(llama_pos), sizeof(pos));
+            if (pos != p0 + (llama_pos) j) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // keep media blocks whole; with media_edges, also take in the blocks right at the span's edges, so a message
     // content that starts or ends with an image is replaced as a unit
     static void kv_splice_snap(const kv_splice_view & v, bool media_edges, int32_t & t0, int32_t & t1) {
@@ -2076,20 +2096,10 @@ private:
         }
 
         // every token of the span must have its cache entry (the last sampled token of a state has none yet)
-        {
-            uint32_t n_cells = 0;
-            memcpy(&n_cells, blob.data() + 12, sizeof(n_cells));
-            bool contiguous = n_cells == (uint32_t) (q1 - q0);
-            for (uint32_t j = 0; contiguous && j < n_cells; ++j) {
-                llama_pos pos;
-                memcpy(&pos, blob.data() + 16 + j*sizeof(llama_pos), sizeof(pos));
-                contiguous = pos == q0 + (llama_pos) j;
-            }
-            if (!contiguous) {
-                err = "src_span [" + std::to_string(q0) + ", " + std::to_string(q1) + ") has " + std::to_string(n_cells) +
-                      " cache entries, not one per token (does it include the state's last, not yet processed token?)";
-                return false;
-            }
+        if (!kv_splice_one_per_token(blob, q0, q1)) {
+            err = "src_span [" + std::to_string(q0) + ", " + std::to_string(q1) + ") does not have one cache entry per "
+                  "token (does it include the state's last, not yet processed token?)";
+            return false;
         }
 
         // sampled tokens are not always the tokenizer's own split of their text: then a prompt that contains the
@@ -2473,7 +2483,8 @@ private:
                 err = "a source conversation contains images, which /kv/splice2 does not support";
                 return false;
             }
-            if (S.empty() || slot.prompt.tokens.get_common_prefix(src_ctx) == 0) {
+            // the conversation loaded must hold the whole source, not just share its start (system prompt, tools)
+            if (S.empty() || slot.prompt.tokens.get_common_prefix(src_ctx) < src_ctx.size()) {
                 skip_all("the source conversation is not cached");
                 continue;
             }
@@ -2509,8 +2520,9 @@ private:
                     continue;
                 }
 
-                // run while both sides have the same tokens, up to the next anchor, the source's cached end, the request's end
-                size_t r_stop = R.size();
+                // run while both sides have the same tokens, up to the next anchor, the source's cached end, the request's last
+                // token (left for the request: re-evaluating a token of a fully built cache would need a checkpoint there)
+                size_t r_stop = R.size() - 1;
                 for (size_t j = i + 1; j < np; ++j) {
                     if (r_anchor[j] >= 0) {
                         r_stop = std::min(r_stop, (size_t) r_anchor[j]);
@@ -2534,8 +2546,9 @@ private:
 
                 const int64_t t_ex = ggml_time_us();
                 pl.blob.resize(llama_memory_seq_span_export(mem, slot.id, pl.s0, pl.s1, nullptr, 0));
-                if (pl.blob.empty() || llama_memory_seq_span_export(mem, slot.id, pl.s0, pl.s1, pl.blob.data(), pl.blob.size()) != pl.blob.size()) {
-                    why[i] = "exporting its cache entries failed";
+                if (pl.blob.empty() || llama_memory_seq_span_export(mem, slot.id, pl.s0, pl.s1, pl.blob.data(), pl.blob.size()) != pl.blob.size() ||
+                        !kv_splice_one_per_token(pl.blob, pl.s0, pl.s1)) {
+                    why[i] = "exporting its cache entries failed (or the source does not have one per token)";
                     continue;
                 }
                 t_export += ms_since(t_ex);
