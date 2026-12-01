@@ -40,3 +40,10 @@ add_executable(jlens-fattn-test
 target_link_libraries(jlens-fattn-test PRIVATE ggml)
 target_include_directories(jlens-fattn-test PRIVATE .)
 install(TARGETS jlens-fattn-test RUNTIME)
+
+add_executable(jlens-firings
+    jlens-firings.cpp
+    jlens-model.cpp)
+target_link_libraries(jlens-firings PRIVATE ggml)
+target_include_directories(jlens-firings PRIVATE .)
+install(TARGETS jlens-firings RUNTIME)
