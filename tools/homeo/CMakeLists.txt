@@ -62,3 +62,8 @@ set(TARGET homeo-neurons)
 add_executable(${TARGET} homeo-neurons.cpp)
 target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
 install(TARGETS ${TARGET} RUNTIME)
+
+set(TARGET homeo-resstats)
+add_executable(${TARGET} homeo-resstats.cpp)
+target_link_libraries(${TARGET} PRIVATE llama ggml ${CMAKE_THREAD_LIBS_INIT})
+install(TARGETS ${TARGET} RUNTIME)
