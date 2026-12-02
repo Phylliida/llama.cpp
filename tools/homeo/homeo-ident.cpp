@@ -28,6 +28,7 @@
 // usage: homeo-ident -m model.gguf (--rollouts rollouts.jsonl | --ids ids.bin) --basis basis.f32 --k K --layer L
 //          --out PREFIX [--n-probe 64] [--doses 0.25] [--n-prefix 16] [--prefix-len 256] [--n-gen 48] [--seed 1]
 //          [--probe-seed 7] [--ids-offset 0] [--ids-stride 100003] [--pause-ms 0] [--log welfare_log.csv]
+// --probe-rows: probe p pushes along basis row p alone (z = e_p, n_probe = K) instead of random unit z. Use it to measure kappa of given directions.
 //          [--log-every 16] [--note text]
 // --pause-ms is re-read from PREFIX.pause_ms (if it exists) before every arm, to change the duty cycle live.
 
@@ -161,6 +162,7 @@ int main(int argc, char ** argv) {
     int layer = -1, K = 0, n_probe = 64, n_prefix = 16, plen = 256, n_gen = 48, seed = 1, probe_seed = 7, ngl = 999;
     int loop_max_p = 16, loop_min_span = 12, incoh_run = 16, ubatch = 512, pause_ms = 0, log_every = 16;
     float incoh_h = 6.0f;
+    bool probe_rows = false;
     int n_threads = (int) std::max(1u, std::thread::hardware_concurrency() / 2);
 
     for (int i = 1; i < argc; ++i) {
@@ -192,12 +194,14 @@ int main(int argc, char ** argv) {
         else if (a == "--log")             log_path      = next();
         else if (a == "--log-every")       log_every     = atoi(next());
         else if (a == "--note")            note          = next();
+        else if (a == "--probe-rows")      probe_rows    = true;
         else { fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 1; }
     }
     if (model_path.empty() || rollouts_path.empty() == ids_path.empty() || out_prefix.empty() || basis_path.empty() || layer < 1 || K < 1) {
         fprintf(stderr, "usage: homeo-ident -m model.gguf (--rollouts rollouts.jsonl | --ids ids.bin) --basis basis.f32 --k K --layer L --out PREFIX [options]\n");
         return 1;
     }
+    if (probe_rows) n_probe = K;
     std::vector<float> doses;
     for (auto & s : split(doses_str)) doses.push_back((float) atof(s.c_str()));
     const int G = n_gen;
@@ -277,9 +281,13 @@ int main(int argc, char ** argv) {
     for (int p = 0; p < n_probe; ++p) {
         std::mt19937_64 rng((uint64_t) probe_seed * 1000003ull + (uint64_t) p);
         std::normal_distribution<float> nd(0.0f, 1.0f);
-        double s2 = 0.0;
-        for (int k = 0; k < K; ++k) { Z[(size_t) p * K + k] = nd(rng); s2 += (double) Z[(size_t) p * K + k] * Z[(size_t) p * K + k]; }
-        for (int k = 0; k < K; ++k) Z[(size_t) p * K + k] = (float) (Z[(size_t) p * K + k] / std::sqrt(s2));
+        if (probe_rows) {
+            Z[(size_t) p * K + p] = 1.0f;
+        } else {
+            double s2 = 0.0;
+            for (int k = 0; k < K; ++k) { Z[(size_t) p * K + k] = nd(rng); s2 += (double) Z[(size_t) p * K + k] * Z[(size_t) p * K + k]; }
+            for (int k = 0; k < K; ++k) Z[(size_t) p * K + k] = (float) (Z[(size_t) p * K + k] / std::sqrt(s2));
+        }
         for (int k = 0; k < K; ++k)
             for (int e = 0; e < n_embd; ++e) U[p][e] += Z[(size_t) p * K + k] * Q[(size_t) k * n_embd + e];
     }
@@ -468,6 +476,7 @@ int main(int argc, char ** argv) {
         meta["model"] = model_path; meta["rollouts"] = rollouts_path; meta["basis"] = basis_path; meta["k"] = K;
         meta["layer"] = layer; meta["resid_norm"] = h_norm; meta["n_prefix"] = NP; meta["prefix_len"] = plen; meta["n_gen"] = G;
         meta["seed"] = seed; meta["probe_seed"] = probe_seed; meta["n_probe"] = n_probe; meta["doses"] = doses;
+        meta["probe_rows"] = probe_rows;
         meta["record_order"] = "unsteered, then for dose in doses, probe in 0..n_probe-1, sign in (+, -)";
         meta["record_layout"] = "f16 dproj [NP][G][K], f32 dnorm [NP][G], f32 ent [NP][G], i32 tok [NP][G], i32 first_div [NP], i32 endpoint [NP]";
         meta["record_bytes"] = rec_bytes;
@@ -555,8 +564,13 @@ int main(int argc, char ** argv) {
     auto log_block = [&]() {
         if (!flog || blk_arms == 0) return;
         char manip[256];
-        snprintf(manip, sizeof(manip), "steer after block %d along +-random unit directions in a %d-dim PCA subspace x dose x mean|h| %.1f (%d arms)",
-                 layer, K, h_norm, blk_arms);
+        if (probe_rows) {
+            snprintf(manip, sizeof(manip), "steer after block %d along +-each of %d given unit directions (--basis rows) x dose x mean|h| %.1f (%d arms)",
+                     layer, K, h_norm, blk_arms);
+        } else {
+            snprintf(manip, sizeof(manip), "steer after block %d along +-random unit directions in a %d-dim PCA subspace x dose x mean|h| %.1f (%d arms)",
+                     layer, K, h_norm, blk_arms);
+        }
         std::string notes = "homeo-ident (plan B); steering from the last prefix token on (prefix unsteered)";
         if (!note.empty()) notes += "; " + note;
         fprintf(flog, "%s,B-ident,%s,%s,%.3f,%lld,%d,%s,%.3f,%s\n", date, csv_q(base_name(model_path)).c_str(), csv_q(manip).c_str(),
