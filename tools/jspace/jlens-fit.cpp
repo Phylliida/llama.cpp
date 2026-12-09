@@ -48,6 +48,11 @@
 //     --tangent-check      S/K: instead of fitting, check u . D_l(v) = v . VJP_l(u) at l = --target-layer against
 //                          the --lrp (S) or plain (K) backward graph for a few random u, v, and exit
 //
+//     --qk-norm-true       R-lens rules (--slens / --lrp): queries and keys read the pre-attention norm's true
+//                          derivative, values keep the LN rule (neuron-lens 0e2b6c8: for attention without q/k norms, as
+//                          GLM-4's, the LN rule makes the scores quadratic in the residual). Recorded in the trailer;
+//                          --in must match
+//
 //     --mid                also fit the lens at every block's MLP input (the residual after attention): a second
 //                          file, the --out path with ".mid" before ".jlns" (--in likewise). R: the VJP at the MLP
 //                          inputs from the same backward; S/K: the tangent there from the same pass
@@ -110,6 +115,7 @@ struct acc_config {
     int32_t  shard        = 0;  // --shard i/n: this file holds only chunks c % n_shards == shard
     int32_t  n_shards     = 1;
     int32_t  site         = 0;  // 0: the block outputs, 1: the MLP inputs (residual after attention; --mid)
+    int32_t  rules        = 0;  // R/S rules: 0 the LN rule at every norm (or not recorded), 1 --qk-norm-true
     bool     has_trailer  = false;
 };
 
@@ -144,6 +150,7 @@ static bool acc_write(const std::string & tmp, const std::vector<std::vector<flo
     put(&cfg.shard,        4, 1);
     put(&cfg.n_shards,     4, 1);
     put(&cfg.site,         4, 1);
+    put(&cfg.rules,        4, 1);
     ok = ok && fflush(f) == 0;
     ok = (fclose(f) == 0) && ok;
     if (!ok) remove(tmp.c_str());
@@ -236,6 +243,8 @@ static bool acc_load(const char * path, std::vector<std::vector<float>> & M,
         if (fread(&kind, 4, 1, f) == 1) cfg.kind = kind;
         if (fread(sh, 4, 2, f) == 2) { cfg.shard = sh[0]; cfg.n_shards = sh[1]; }
         if (fread(&site, 4, 1, f) == 1) cfg.site = site;
+        int32_t rules;
+        if (fread(&rules, 4, 1, f) == 1) cfg.rules = rules;
     }
     fclose(f);
     return true;
@@ -420,10 +429,12 @@ static int fit_tangent(const jlens_model & model, ggml_backend_t backend, ggml_b
     cfg.target_layer = nbk < n_layer ? nbk - 1 : -1; // S/K: the last fitted block, -1 for all
     cfg.kind = p.lrp ? 2 : 3;
     cfg.shard = p.shard; cfg.n_shards = p.n_shards;
+    cfg.rules = model.hparams.qk_norm_true ? 1 : 0;
     int start_chunk = p.start_chunk;
     if (!p.in_path.empty()) {
         const acc_config prev = acc_load_sites(p.in_path, A, n_embd, n_layer);
         if (!prev.has_trailer || prev.kind != cfg.kind) die("--in is not a fit of the same lens kind");
+        if (prev.rules != cfg.rules) die("--in was fit with different rules (--qk-norm-true)");
         if (prev.skip_first != cfg.skip_first || prev.xpos != cfg.xpos || prev.n_tokens != cfg.n_tokens)
             die("--in was fit with different --skip-first / --xpos / --chunk-len");
         if (prev.target_layer != cfg.target_layer) die("--in was fit with a different --max-block");
@@ -653,6 +664,12 @@ static void dt_wire(const dt_setup & s, std::vector<jlens_lrp_leaves> & leaves) 
             dst[k]->data = src->data;
             dst[k]->buffer = src->buffer;
         }
+        if (lv.xhat) {
+            snprintf(name, sizeof(name), "jlens_dt_%d_xhat", (int) il);
+            const ggml_tensor * src = get(name, lv.xhat);
+            lv.xhat->data = src->data;
+            lv.xhat->buffer = src->buffer;
+        }
     }
 }
 
@@ -793,10 +810,12 @@ static int fit_adjoint(const jlens_model & model, ggml_backend_t backend, ggml_b
     acc_config cfg;
     cfg.skip_first = p.skip_first; cfg.xpos = 1; cfg.n_tokens = n_tokens; cfg.target_layer = target;
     cfg.kind = 1; cfg.shard = p.shard; cfg.n_shards = p.n_shards;
+    cfg.rules = model.hparams.qk_norm_true ? 1 : 0;
     int start_chunk = p.start_chunk;
     if (!p.in_path.empty() && !wn) {
         const acc_config prev = acc_load_sites(p.in_path, A, n_embd, n_layer);
         if (!prev.has_trailer || prev.kind != cfg.kind) die("--in is not an R-lens fit with a lens kind");
+        if (prev.rules != cfg.rules) die("--in was fit with different rules (--qk-norm-true)");
         if (prev.skip_first != cfg.skip_first || prev.xpos != cfg.xpos || prev.n_tokens != cfg.n_tokens)
             die("--in was fit with different --skip-first / --xpos / --chunk-len");
         if (prev.target_layer != cfg.target_layer) die("--in was fit with a different --target-layer");
@@ -953,6 +972,7 @@ int main(int argc, char ** argv) {
     int r_batch = 0;                   // --r-batch: R-lens directions per pass of the batched adjoint (0: autodiff path)
     bool adjoint_check = false;        // --adjoint-check: batched adjoint vs the autodiff backward, then exit
     bool r_int8 = false;               // --r-int8: adjoint weight products on transposed Q8_0 copies (int8 MMQ)
+    bool qk_norm_true = false;         // --qk-norm-true: q/k read the pre-attention norm's true derivative (R/S rules)
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -993,6 +1013,7 @@ int main(int argc, char ** argv) {
         else if (a == "--r-batch")       r_batch = atoi(argv[++i]);
         else if (a == "--adjoint-check") adjoint_check = true;
         else if (a == "--r-int8")        r_int8 = true;
+        else if (a == "--qk-norm-true")  qk_norm_true = true;
         else if (a == "--shard") { if (sscanf(argv[++i], "%d/%d", &shard, &n_shards) != 2 || n_shards < 1 || shard < 0 || shard >= n_shards) die("--shard wants i/n with 0 <= i < n"); }
         else { fprintf(stderr, "unknown arg: %s\n", a.c_str()); return 1; }
     }
@@ -1057,10 +1078,14 @@ int main(int argc, char ** argv) {
     }
     if (!backend) die("backend init failed");
 
+    if (qk_norm_true && !(slens || lrp))
+        die("--qk-norm-true changes the R-lens rules: for --slens / --lrp (the K- and J-lenses take true derivatives already)");
     jlens_model model;
     if (!jlens_model_load(model_path.c_str(), buft, model, /*with_head=*/false)) die("model load failed");
     const int64_t n_embd  = model.hparams.n_embd;
     const int64_t n_layer = model.hparams.n_layer;
+    model.hparams.qk_norm_true = qk_norm_true;
+    if (qk_norm_true) fprintf(stderr, "jlens-fit: --qk-norm-true: queries and keys take the pre-attention norm's true derivative\n");
     if (fd_layer >= n_layer) die("--fd-check layer out of range");
     if (fd_block >  n_layer) die("--fd-block out of range");
 
@@ -1260,6 +1285,12 @@ int main(int argc, char ** argv) {
                 if (!t || !ggml_are_same_shape(t, lat[k])) die("dt attention output missing or misshapen");
                 wire(lat[k], t);
             }
+            if (lv.xhat) {
+                snprintf(name, sizeof(name), "jlens_dt_%d_xhat", il);
+                ggml_tensor * t = ggml_graph_get_tensor(dt.gf, name);
+                if (!t || !ggml_are_same_shape(t, lv.xhat)) die("dt xhat output missing or misshapen");
+                wire(lv.xhat, t);
+            }
         }
         // constants
         std::vector<float> ones(n_tokens, 1.0f);
@@ -1321,6 +1352,7 @@ int main(int argc, char ** argv) {
             for (int k = 0; k < 4; ++k) wire(dst.rms_inv[k], src.rms_inv[k]);
             wire(dst.sig_up, src.sig_up); wire(dst.silu_gate, src.silu_gate);
             wire(dst.qp, src.qp); wire(dst.kp, src.kp); wire(dst.vt, src.vt); wire(dst.P, src.P);
+            if (dst.xhat) wire(dst.xhat, src.xhat);
         }
         ggml_gallocr_t cgal = ggml_gallocr_new(buft);
         if (!ggml_gallocr_alloc_graph(cgal, adj.gf)) die("adjoint galloc failed");
@@ -1782,6 +1814,7 @@ int main(int argc, char ** argv) {
     acfg.kind         = lrp ? 1 : 0;
     acfg.shard        = shard;
     acfg.n_shards     = n_shards;
+    acfg.rules        = model.hparams.qk_norm_true ? 1 : 0;
     if (fitting) {
         p_host.resize((size_t) n_embd * n_embd);
         A.init(mid, n_embd, n_layer);
@@ -1800,6 +1833,7 @@ int main(int argc, char ** argv) {
                 // fix (attention linearized at a drifted forward); adding new probes to one would mix estimators
                 if (prev.kind < 0) die("--in records no lens kind (fit before 2026-11-11); refit from scratch");
                 if (prev.kind != acfg.kind) die("--in is a fit of a different lens kind");
+                if (prev.rules != acfg.rules) die("--in was fit with different rules (--qk-norm-true)");
                 if (prev.shard != shard || prev.n_shards != n_shards) die("--in holds a different --shard");
                 // auto-resume: with no explicit --start-chunk, continue where the
                 // checkpoint left off; an explicit value must match exactly

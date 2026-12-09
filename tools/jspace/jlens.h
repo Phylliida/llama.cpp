@@ -30,6 +30,11 @@ struct jlens_hparams {
     int64_t n_ctx_train = 0;
     float   rope_freq_base = 10000.0f;
     float   norm_eps       = 1e-5f;
+    // not a GGUF hparam: a rule switch for the R-lens rules (the R- and S-lens graphs; the J/K graphs take true
+    // derivatives anyway). Set: queries and keys read the pre-attention norm's true derivative, values keep the LN rule
+    // (neuron-lens 0e2b6c8, for attention without q/k norms as GLM-4's: under the LN rule the scores go quadratic in
+    // the residual, Pythia-1.4B 400x over the true Jacobian on one direction). jlens-fit --qk-norm-true
+    bool    qk_norm_true   = false;
 };
 
 // minimal weight-access interface needed by the graph builders, so the same
@@ -142,11 +147,15 @@ bool jlens_build_forward(const jlens_weights & m, int n_tokens, bool with_grad_f
 //   jlens_dt_<il>_kp          [n_embd_head, n_tokens, n_head_kv]  roped keys, heads last
 //   jlens_dt_<il>_vt          [n_tokens, n_embd_head, n_head_kv]  values, transposed
 //   jlens_dt_<il>_P           [n_kv, n_q, n_head]                 attention probabilities
+//   jlens_dt_<il>_xhat        [n_embd, n_tokens]  the pre-attention norm's x * rms_inv (hparams.qk_norm_true only)
 // dt_one/dt_eps: [1] f32 constant leaves (1.0, norm_eps) owned by the caller.
 //
 // jlens_build_forward_lrp builds the same network with the LRP rules baked in as
 // detached-leaf structure, so ordinary autodiff over it yields the LRP backward:
 //   rms_norm(x)*w  -> (x * rms_inv_leaf) * w                 (LN-rule)
+//                     with hparams.qk_norm_true, the queries' and keys' copy of the pre-attention norm is instead
+//                     y - xhat_leaf * w * (rms_inv_leaf * mean(xhat_leaf * x) - (1 - eps rms_inv_leaf^2)): the same
+//                     value up to rounding, and its derivative the norm's true one, rms_inv (dx - xhat mean(xhat dx)) w
 //   swiglu(g, u)   -> 0.5*g*(sig*up)_leaf + 0.5*silu_leaf*u
 //                                                        (identity + half rule)
 //   attention      -> its first-order expansion around the dt q, k, v, P (true derivative):
@@ -165,6 +174,7 @@ struct jlens_lrp_leaves {
     ggml_tensor * kp         = nullptr; // [n_embd_head, n_tokens, n_head_kv]
     ggml_tensor * vt         = nullptr; // [n_tokens, n_embd_head, n_head_kv]
     ggml_tensor * P          = nullptr; // [n_tokens, n_tokens, n_head]
+    ggml_tensor * xhat       = nullptr; // [n_embd, n_tokens] pre-attention x * rms_inv (hparams.qk_norm_true only)
 };
 
 struct jlens_lrp_forward : jlens_forward {
@@ -181,7 +191,7 @@ bool jlens_build_forward_lrp(const jlens_weights & m, int n_tokens, jlens_lrp_fo
 // position broadcast over them by tiling. lrp: the R-lens rules (norm scale held constant; SwiGLU identity + half
 // rule), so the map is exactly the transpose of the jlens_build_forward_lrp backward (the S-lens); otherwise true
 // derivatives, the transpose of the jlens_build_forward backward (the K-lens). Attention takes its true derivative in
-// both, as those graphs do. one: [1, n_tokens] f32 ones, eps: [1] f32 norm_eps (caller-owned constants).
+// both, as those graphs do (and with hparams.qk_norm_true, under lrp, so do the queries' and keys' pre-attention norm). one: [1, n_tokens] f32 ones, eps: [1] f32 norm_eps (caller-owned constants).
 struct jlens_tangent_forward {
     ggml_context * gctx = nullptr;
     ggml_cgraph  * gf   = nullptr;
