@@ -2790,7 +2790,8 @@ void ggml_vec_dot_iq2_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
 #if defined(__AVX2__)
 
-    const __m256i mone = _mm256_set1_epi8(1);
+    // vpsignb needs only the sign: 127 + any nonzero selector wraps to a negative byte.
+    const __m256i sign_bias = _mm256_set1_epi8(127);
     static const char block_sign_shuffle_mask_1[32] = {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02, 0x02,
         0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06, 0x06,
@@ -2871,20 +2872,20 @@ void ggml_vec_dot_iq2_xs_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const v
 
             __m256i signs;
             signs = _mm256_shuffle_epi8(full_signs_1, block_sign_shuffle_1);
-            signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
-            const __m256i q8s_1 = _mm256_sign_epi8(q8_1, _mm256_or_si256(signs, mone));
+            signs = _mm256_add_epi8(_mm256_and_si256(signs, bit_selector_mask), sign_bias);
+            const __m256i q8s_1 = _mm256_sign_epi8(q8_1, signs);
 
             signs = _mm256_shuffle_epi8(full_signs_1, block_sign_shuffle_2);
-            signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
-            const __m256i q8s_2 = _mm256_sign_epi8(q8_2, _mm256_or_si256(signs, mone));
+            signs = _mm256_add_epi8(_mm256_and_si256(signs, bit_selector_mask), sign_bias);
+            const __m256i q8s_2 = _mm256_sign_epi8(q8_2, signs);
 
             signs = _mm256_shuffle_epi8(full_signs_2, block_sign_shuffle_1);
-            signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
-            const __m256i q8s_3 = _mm256_sign_epi8(q8_3, _mm256_or_si256(signs, mone));
+            signs = _mm256_add_epi8(_mm256_and_si256(signs, bit_selector_mask), sign_bias);
+            const __m256i q8s_3 = _mm256_sign_epi8(q8_3, signs);
 
             signs = _mm256_shuffle_epi8(full_signs_2, block_sign_shuffle_2);
-            signs = _mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask);
-            const __m256i q8s_4 = _mm256_sign_epi8(q8_4, _mm256_or_si256(signs, mone));
+            signs = _mm256_add_epi8(_mm256_and_si256(signs, bit_selector_mask), sign_bias);
+            const __m256i q8s_4 = _mm256_sign_epi8(q8_4, signs);
 
             const __m256i dot1  = _mm256_maddubs_epi16(q2_1, q8s_1);
             const __m256i dot2  = _mm256_maddubs_epi16(q2_2, q8s_2);
@@ -3095,7 +3096,7 @@ static inline __attribute__((always_inline)) void ggml_vec_dot_iq2_xs_q8_K_ny(in
         0x00, 0x80, 0x80, 0x00, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x00, 0x80, 0x80, 0x00,
         0x00, 0x80, 0x80, 0x00, 0x80, 0x00, 0x00, 0x80, 0x80, 0x00, 0x00, 0x80, 0x00, 0x80, 0x80, 0x00,
     };
-    const __m256i mone                 = _mm256_set1_epi8(1);
+    const __m256i sign_bias            = _mm256_set1_epi8(127);
     const __m256i bit_selector_mask    = _mm256_loadu_si256((const __m256i*)bit_selector_mask_bytes);
     const __m256i block_sign_shuffle_1 = _mm256_loadu_si256((const __m256i*)block_sign_shuffle_mask_1);
     const __m256i block_sign_shuffle_2 = _mm256_loadu_si256((const __m256i*)block_sign_shuffle_mask_2);
@@ -3133,7 +3134,7 @@ static inline __attribute__((always_inline)) void ggml_vec_dot_iq2_xs_q8_K_ny(in
                 const __m256i grid = _mm256_set_epi64x(iq2xs_grid[q[3] & 511], iq2xs_grid[q[2] & 511],
                                                        iq2xs_grid[q[1] & 511], iq2xs_grid[q[0] & 511]);
                 __m256i signs = _mm256_shuffle_epi8(full_signs[k >> 1], (k & 1) ? block_sign_shuffle_2 : block_sign_shuffle_1);
-                signs = _mm256_or_si256(_mm256_cmpeq_epi8(_mm256_and_si256(signs, bit_selector_mask), bit_selector_mask), mone);
+                signs = _mm256_add_epi8(_mm256_and_si256(signs, bit_selector_mask), sign_bias);
                 const __m256i sc = _mm256_shuffle_epi8(scales_eo, get_scale_shuffle_k4(ib32 + k));
                 for (int t = 0; t < ny; ++t) {
                     const __m256i q8  = _mm256_loadu_si256((const __m256i *) (y[t][i].qs + 32*(ib32 + k)));

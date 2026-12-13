@@ -1839,6 +1839,20 @@ static int ggml_mmid_chunk_rows(void) {
     return rows;
 }
 
+// Keep large reads for most of the pool. Split the last wave into quarters to shorten the wait at the barrier.
+static inline int ggml_mmid_tail(int n_items, int nth, int64_t rows, int chunk) {
+    return chunk == 128 && rows % chunk == 0 && nth >= 8 && n_items >= 4*nth ? nth : 0;
+}
+
+static inline int ggml_mmid_job(int item, int full, int nchunk, int chunk, int64_t rows, int64_t * lo, int64_t * hi) {
+    const bool small = item >= full;
+    const int block = small ? full + (item - full)/4 : item;
+    const int width = small ? chunk/4 : chunk;
+    *lo = (int64_t) (block % nchunk)*chunk + (small ? ((item - full)%4)*width : 0);
+    *hi = MIN(*lo + width, rows);
+    return block / nchunk;
+}
+
 // MoE decode prefetch (ggml_cpu_moe_prefetch): row chunk j of expert e belongs to thread group (j + e) % n_groups,
 // both when it is prefetched and when the pooled MUL_MAT_ID computes it
 enum { GGML_MOE_PF_MAX = 32, GGML_MOE_PF_GROUPS_MAX = 16, GGML_MOE_PF_ITEMS = 2048 };
@@ -2305,10 +2319,11 @@ static void ggml_compute_forward_mul_mat_id(
         // reuse expert 0's counter: it was set to nth above and the per-expert path is skipped
         atomic_int * ctr = (atomic_int *) (atomic_current_chunk + 0);
 
-        for (int item = ith; item < n_items; item = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed)) {
-            const int     cur_a     = active[item / nchunk0];
-            const int64_t ir0_start = (int64_t) (item % nchunk0) * CHUNK_ROWS;
-            const int64_t ir0_end   = MIN(ir0_start + CHUNK_ROWS, ne01);
+        const int tail = ggml_mmid_tail(n_items, nth, ne01, CHUNK_ROWS);
+        const int full = n_items - tail;
+        for (int item = ith; item < full + 4*tail; item = atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed)) {
+            int64_t ir0_start, ir0_end;
+            const int cur_a = active[ggml_mmid_job(item, full, nchunk0, CHUNK_ROWS, ne01, &ir0_start, &ir0_end)];
             ggml_compute_forward_mul_mat_id_one_chunk(
                 dst, src0, src1, ids, cur_a,
                 ir0_start, ir0_end, 0, matrix_row_counts[cur_a],
@@ -4079,13 +4094,15 @@ static void ggml_compute_forward_mul_mat_id_situ_fused(
     ggml_mmid_pf_iter pf_it;
     const bool use_pf = n_as > GGML_MOE_PF_GROUPS_MAX && ggml_mmid_pf_init(&pf_it, src0g, active, n_active, nchunk0, ith, nth);
 
+    const int tail = use_pf ? 0 : ggml_mmid_tail(n_items, nth, ne01, CHUNK_ROWS);
+    const int full = n_items - tail;
     for (int item = ith; ; item = use_pf ? item : atomic_fetch_add_explicit(ctr, 1, memory_order_relaxed)) {
-        if (use_pf ? !ggml_mmid_pf_next(&pf_it, atomic_current_chunk, &item) : item >= n_items) {
+        if (use_pf ? !ggml_mmid_pf_next(&pf_it, atomic_current_chunk, &item) : item >= full + 4*tail) {
             break;
         }
-        const int     cur_a = use_pf ? item / nchunk0 : active[item / nchunk0];
-        const int64_t ir0   = (int64_t) (item % nchunk0) * CHUNK_ROWS;
-        const int64_t ir1   = MIN(ir0 + CHUNK_ROWS, ne01);
+        int64_t ir0, ir1;
+        const int idx = ggml_mmid_job(item, use_pf ? INT32_MAX : full, nchunk0, CHUNK_ROWS, ne01, &ir0, &ir1);
+        const int cur_a = use_pf ? idx : active[idx];
         const char * g0 = (const char *) src0g->data + cur_a*src0g->nb[2];
         const char * u0 = (const char *) src0u->data + cur_a*src0u->nb[2];
 

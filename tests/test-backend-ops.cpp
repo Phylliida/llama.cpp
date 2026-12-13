@@ -10599,6 +10599,12 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
             test_cases.emplace_back(new test_mul_mat_id_situ(type_a, 8, 4, 384, n, 512, 0, true));
         }
     }
+    // Enough 128-row jobs to split the last wave on a 32-core CPU, with single and shared experts.
+    for (int n : {1, 3}) {
+        test_cases.emplace_back(new test_mul_mat_id_situ(GGML_TYPE_IQ2_XS, 16, 16, 2048, n, 256, 0));
+        test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XS, GGML_TYPE_F32, 16, 16, false, 2048, n, 256));
+    }
+
     // pooled decode MUL_MAT_ID with experts shared by 2-4 tokens
     for (int n : {2, 3, 4}) {
         test_cases.emplace_back(new test_mul_mat_id(GGML_TYPE_IQ2_XS, GGML_TYPE_F32, 8, 4, false, 512, n, 256));
