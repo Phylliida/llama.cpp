@@ -3036,6 +3036,25 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     q = ggml_view_4d(ctx0, q, q->ne[0], q->ne[1], q->ne[2]/n_stream, n_stream, q->nb[1], q->nb[2], q->nb[3]/n_stream, 0);
 
+    // K3 verify: all 96 queries share one KV head. Pack six groups per token into five 4x16 tiles instead of six.
+    bool pack_mla = false;
+    if (arch == LLM_ARCH_KIMI_K3 && v_mla && cparams.flash_attn && !kq_b && !sinks && !n_kv_max &&
+            n_stream == 1 && q->ne[0] == 576 && q->ne[1] == 96 && q->ne[2] == 3 && ggml_is_contiguous(q) &&
+            k->type == GGML_TYPE_Q8_0 && v->type == GGML_TYPE_Q8_0 && k->ne[1] == 1 && v->ne[1] == 1 &&
+            !v_trans && hparams.f_max_alibi_bias == 0.0f &&
+            kq_mask && ggml_is_contiguous(kq_mask) && kq_mask->ne[0] == k->ne[2] && kq_mask->ne[1] == 3 && ggml_is_matrix(kq_mask)) {
+        const char * env = getenv("LLAMA_K3_MLA_PACK_MIN_KV");
+        const int min_kv = env ? atoi(env) : 0;
+        if (min_kv > 0 && k->ne[2] >= min_kv) {
+            pack_mla = true;
+            q = ggml_reshape_3d(ctx0, q, 576, 16, 18);
+            // Virtual query 6*t + g must see token t's mask, not a new causal position.
+            kq_mask = ggml_reshape_3d(ctx0, kq_mask, k->ne[2], 1, 3);
+            kq_mask = ggml_repeat_4d(ctx0, kq_mask, k->ne[2], 6, 3, 1);
+            kq_mask = ggml_reshape_2d(ctx0, kq_mask, k->ne[2], 18);
+        }
+    }
+
     q = ggml_permute(ctx0, q, 0, 2, 1, 3);
     k = ggml_permute(ctx0, k, 0, 2, 1, 3);
     v = ggml_permute(ctx0, v, 0, 2, 1, 3);
@@ -3068,6 +3087,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         ggml_flash_attn_ext_set_n_kv_max(cur, static_cast<int32_t>(n_kv_max));
         ggml_prec_set_acc(cur, GGML_PREC_F32);
 
+        if (pack_mla) {
+            // Restore the original head indices before the per-head value projection.
+            cur = ggml_reshape_4d(ctx0, cur, cur->ne[0], 96, 3, 1);
+        }
         if (v_mla) {
 #if 0
             // v_mla can be applied as a matrix-vector multiplication with broadcasting across dimension 3 == n_tokens.

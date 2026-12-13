@@ -11550,6 +11550,10 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     // Kimi-K3 MLA: 96 query heads on one latent KV head, verify batches of 1-4 tokens, up to a 96k context
     for (ggml_type type_KV : { GGML_TYPE_F16, GGML_TYPE_Q8_0 }) {
         for (int kv : { 512, 4096, 32768, 98304 }) {
+            // Packed K3 Q8_0 verify: 6 groups of 16 heads per token, with V aliasing K.
+            if (type_KV == GGML_TYPE_Q8_0) {
+                test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {16, 1}, kv, 18, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 2, 1, 3}, true, true));
+            }
             for (int nb : { 1, 2, 3, 4 }) {
                 test_cases.emplace_back(new test_flash_attn_ext(576, 512, 1, {96, 1}, kv, nb, true, false, 0, 0, GGML_PREC_F32, type_KV, type_KV, {0, 1, 2, 3}, true, true));
             }
