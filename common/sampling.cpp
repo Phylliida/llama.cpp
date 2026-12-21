@@ -591,7 +591,9 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
-llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+// draw a token with the reasoning budget and the sampler chain, and leave their distribution in gsmpl->cur_p. The grammar
+// is only applied with grammar_first; otherwise the token still has to pass common_sampler_check_grammar
+static llama_token common_sampler_draw(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
     // start measuring sampling time after the llama_context synchronization in order to not measure any ongoing async operations
@@ -637,11 +639,21 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
 
     llama_sampler_apply(chain, &cur_p);
 
-    id = cur_p.data[cur_p.selected].id;
+    return cur_p.data[cur_p.selected].id;
+}
 
-    if (grammar_first || !grammar_should_apply(gsmpl)) {
+// return the drawn token if the grammar allows it, else sample again with the grammar applied first
+static llama_token common_sampler_check_grammar(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, llama_token id) {
+    if (!grammar_should_apply(gsmpl)) {
         return id;
     }
+
+    const auto tm = gsmpl->tm();
+
+    auto & grmr    = gsmpl->grmr;
+    auto & rbudget = gsmpl->rbudget;
+    auto & chain   = gsmpl->chain;
+    auto & cur_p   = gsmpl->cur_p;
 
     // check if it the sampled token fits the grammar (grammar-based rejection sampling)
     {
@@ -673,6 +685,12 @@ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_co
     id = cur_p.data[cur_p.selected].id;
 
     return id;
+}
+
+llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+    const llama_token id = common_sampler_draw(gsmpl, ctx, idx, grammar_first);
+
+    return grammar_first ? id : common_sampler_check_grammar(gsmpl, ctx, idx, id);
 }
 
 // TEMP experiment (LLAMA_SPEC_RS_STATS), see sampling.h
@@ -758,7 +776,7 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
         const std::vector<std::vector<llama_token_data>> & draft_probs, std::mt19937 & rng) {
     GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
 
-    if (draft_probs.size() < draft.size() || gsmpl->grmr || gsmpl->rbudget) {
+    if (draft_probs.size() < draft.size()) {
         return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, false);
     }
 
@@ -768,9 +786,11 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     result.reserve(idxs.size());
 
     for (size_t i = 0; i < draft.size(); i++) {
-        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], false);
+        const llama_token id = common_sampler_draw(gsmpl, ctx, idxs[i], false);
 
-        // the target's sampling distribution: candidates after the chain, p normalized by the final sampler
+        // the target's sampling distribution: candidates after the chain, p normalized by the final sampler. A grammar is
+        // not part of it: common_sampler_sample draws from this distribution first and samples again if the grammar
+        // refuses the token, so the verified token below takes the place of that first draw
         const llama_token_data_array & cur_p = gsmpl->cur_p;
         const auto & q = draft_probs[i];
         auto q_of = [&](llama_token t) {
@@ -795,34 +815,36 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 
         common_sampler_temp_rs_log(&cur_p, (int) i, draft[i], accept); // TEMP experiment (LLAMA_SPEC_RS_STATS)
 
-        if (accept) {
-            common_sampler_accept(gsmpl, draft[i], true);
-            result.push_back(draft[i]);
-            continue;
-        }
+        llama_token tok = draft[i];
 
-        // rejected: sample from the residual max(0, p - q) (the target's own draw if it is empty by rounding)
-        llama_token tok = id;
-        double sum = 0.0;
-        for (size_t k = 0; k < cur_p.size; ++k) {
-            sum += std::max(0.0f, cur_p.data[k].p - q_of(cur_p.data[k].id));
-        }
-        if (sum > 0.0) {
-            const double target = uniform(rng)*sum;
-            double cum = 0.0;
+        if (!accept) {
+            // rejected: sample from the residual max(0, p - q) (the target's own draw if it is empty by rounding)
+            tok = id;
+            double sum = 0.0;
             for (size_t k = 0; k < cur_p.size; ++k) {
-                cum += std::max(0.0f, cur_p.data[k].p - q_of(cur_p.data[k].id));
-                if (cum >= target) {
-                    tok = cur_p.data[k].id;
-                    break;
+                sum += std::max(0.0f, cur_p.data[k].p - q_of(cur_p.data[k].id));
+            }
+            if (sum > 0.0) {
+                const double target = uniform(rng)*sum;
+                double cum = 0.0;
+                for (size_t k = 0; k < cur_p.size; ++k) {
+                    cum += std::max(0.0f, cur_p.data[k].p - q_of(cur_p.data[k].id));
+                    if (cum >= target) {
+                        tok = cur_p.data[k].id;
+                        break;
+                    }
                 }
             }
         }
 
+        tok = common_sampler_check_grammar(gsmpl, ctx, idxs[i], tok);
+
         common_sampler_accept(gsmpl, tok, true);
         result.push_back(tok);
 
-        return result;
+        if (tok != draft[i]) {
+            return result;
+        }
     }
 
     const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[draft.size()], false);

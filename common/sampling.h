@@ -93,7 +93,8 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
 // probability min(1, p_target/p_draft) under the target's sampling distribution, else a token is sampled from
 // max(0, p_target - p_draft) and verification stops. The accepted tokens are distributed exactly as plain sampling from
 // the target, with more accepted drafts than exact matching when the target is uncertain.
-// Falls back to exact matching when draft_probs does not cover the draft or a grammar / reasoning budget is active.
+// A reasoning budget is part of the target's distribution. A grammar checks the verified token and samples again if it
+// refuses it, as in common_sampler_sample. Falls back to exact matching when draft_probs does not cover the draft.
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft,
         const std::vector<std::vector<llama_token_data>> & draft_probs, std::mt19937 & rng);
 
