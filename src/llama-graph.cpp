@@ -1987,6 +1987,63 @@ static void moe_oracle_count(ggml_tensor * dst, const ggml_tensor * a, int ith, 
     g_moe_oracle_slots += (double) n;
 }
 
+// LLAMA_MOE_MEAN=<file>: the mean output of every routed expert over a calibration text, int64 {magic, n_embd, n_expert,
+// n_layer}, then F16 [n_layer][n_expert][n_embd]. A skipped expert (LLAMA_MOE_SKIP) then contributes its weight x its mean
+// instead of nothing: its slot comes back from the CPU as zeros anyway, so the mean goes there and the slot keeps its weight
+struct moe_mean_table {
+    int64_t n_embd = 0, n_expert = 0;
+    std::vector<ggml_fp16_t> data;
+    struct layer { const moe_mean_table * table; int64_t il; };
+    std::vector<layer> layers;
+};
+
+static const moe_mean_table * moe_mean_get() {
+    static const moe_mean_table * table = []() -> const moe_mean_table * {
+        const char * path = getenv("LLAMA_MOE_MEAN");
+        if (!path || !*path) {
+            return nullptr;
+        }
+        FILE * f = fopen(path, "rb");
+        int64_t head[4];
+        if (!f || fread(head, sizeof(head), 1, f) != 1 || head[0] != 0x4e41454d334bLL) {
+            GGML_ABORT("LLAMA_MOE_MEAN: cannot read %s", path);
+        }
+        auto * t = new moe_mean_table;
+        t->n_embd   = head[1];
+        t->n_expert = head[2];
+        t->data.resize((size_t) head[1]*head[2]*head[3]);
+        if (fread(t->data.data(), sizeof(ggml_fp16_t), t->data.size(), f) != t->data.size()) {
+            GGML_ABORT("LLAMA_MOE_MEAN: %s is truncated", path);
+        }
+        fclose(f);
+        for (int64_t il = 0; il < head[3]; ++il) {
+            t->layers.push_back({ t, il });
+        }
+        LLAMA_LOG_INFO("%s: mean expert outputs from %s (%.0f MiB)\n", __func__, path, t->data.size()*sizeof(ggml_fp16_t)/1048576.0);
+        return t;
+    }();
+    return table;
+}
+
+// in place on src[0] = the expert outputs [n_embd, n_used, n_tokens]; src[1] ids and src[2] weights in use (0 = skipped)
+static void moe_mean_fill(ggml_tensor * dst, int ith, int nth, void * userdata) {
+    const auto & ref = *(const moe_mean_table::layer *) userdata;
+    const moe_mean_table & m = *ref.table;
+    const ggml_tensor * ids = dst->src[1];
+    const ggml_tensor * w   = dst->src[2];
+    int n = 0;
+    for (int64_t t = 0; t < ids->ne[1]; ++t) {
+        for (int64_t s = 0; s < ids->ne[0]; ++s) {
+            if (*(const float *) ((const char *) w->data + t*w->nb[1] + s*w->nb[0]) != 0.0f || n++ % nth != ith) {
+                continue;
+            }
+            const int32_t e = *(const int32_t *) ((const char *) ids->data + t*ids->nb[1] + s*ids->nb[0]);
+            ggml_fp16_to_fp32_row(m.data.data() + (ref.il*m.n_expert + e)*m.n_embd,
+                (float *) ((char *) dst->data + t*dst->nb[2] + s*dst->nb[1]), m.n_embd);
+        }
+    }
+}
+
 ggml_tensor * llm_graph_context::build_moe_ffn(
          ggml_tensor * cur,
          ggml_tensor * gate_inp,
@@ -2251,6 +2308,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
         cb(moe_skip_tau_pos, "ffn_moe_skip_tau_pos", -1);
     }
     ggml_tensor * skip_w = nullptr;
+    const moe_mean_table * skip_mean = nullptr;
     if (tau > 0.0f && norm_w && !weight_before_ffn && !skip_oracle) {
         ggml_tensor * w2 = ggml_reshape_2d(ctx0, weights, n_expert_used, n_tokens);
         // the top expert always has weight >= 1/n_expert_used, so tau below that keeps at least one
@@ -2297,16 +2355,28 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
                 keep = ggml_mul(ctx0, keep, ggml_scale_bias(ctx0, moe_pad_flag, -1.0f, 1.0f));
             }
         }
+        skip_mean = arch == LLM_ARCH_KIMI_K3 && !moe_pad_flag && !down_exps_s && !down_exps_b ? moe_mean_get() : nullptr;
+        if (skip_mean) {
+            GGML_ASSERT(skip_mean->n_embd == n_embd && skip_mean->n_expert == n_expert && il >= 0 && il < (int) skip_mean->layers.size());
+        }
+        ggml_tensor * w_all = w2;
         w2 = ggml_mul(ctx0, w2, keep);
         if (skip_renorm) {
             ggml_tensor * w_sum = ggml_clamp(ctx0, ggml_sum_rows(ctx0, w2), 6.103515625e-5, INFINITY);
             w2 = ggml_div(ctx0, w2, w_sum);
+            w_all = skip_mean ? ggml_div(ctx0, w_all, w_sum) : w_all;
         }
         if (w_scale != 0.0f && w_scale != 1.0f) {
             w2 = ggml_scale(ctx0, w2, w_scale);
+            w_all = skip_mean ? ggml_scale(ctx0, w_all, w_scale) : w_all;
         }
         cb(w2, "ffn_moe_weights_skip", il);
-        skip_w  = w2;
+        skip_w = w2;
+        if (skip_mean) {
+            cb(w_all, "ffn_moe_weights_fill", il);
+            ggml_build_forward_expand(gf, w2);
+            w2 = w_all;
+        }
         weights = ggml_reshape_3d(ctx0, w2, 1, n_expert_used, n_tokens);
     } else if (w_scale != 0.0f && w_scale != 1.0f) {
         weights = ggml_scale(ctx0, weights, w_scale);
@@ -2681,6 +2751,15 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     experts = build_lora_mm_id(down_exps, cur, selected_experts, down_exps_s); // [n_embd, n_expert_used, n_tokens]
     set_cpu_part(experts, 2);
+    if (skip_mean) {
+        // before the GPU's slots are added: this op stays in the CPU split of the experts, which has the ids and skip_w already
+        cb(experts, "ffn_moe_down", il); // the diagnostics of the CPU kernels go by this name
+        ggml_tensor * args[] = { selected_experts, skip_w };
+        experts = ggml_custom_inplace(ctx0, experts, args, 2, moe_mean_fill, GGML_N_TASKS_MAX,
+            const_cast<moe_mean_table::layer *>(&skip_mean->layers[il]));
+        ggml_backend_sched_set_tensor_backend(sched, experts, backend_cpu);
+        cb(experts, "ffn_moe_filled", il);
+    }
     if (experts_gpu) {
         experts = ggml_add(ctx0, experts, experts_gpu);
     }
